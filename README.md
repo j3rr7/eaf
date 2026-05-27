@@ -140,8 +140,7 @@ To get started:
 ## Support
 
 If you'd like to support this project, a donation is appreciated:
+
 [![Sponsor][github-sponsor-badge]][github-sponsor]
-[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20me%20a%20coffee-☕-ffdd00)](https://www.buymeacoffee.com/yourname)
-[![PayPal](https://img.shields.io/badge/Donate-PayPal-blue)](https://www.paypal.me/yourname)
 
 _Thanks for any support — it helps keep development going!_
