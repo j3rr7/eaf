@@ -19,7 +19,7 @@ use thiserror::Error;
 pub enum EafError {
     /// Error originating from metadata serialization/deserialization.
     #[error("Serialization error: {0}")]
-    Serialization(#[from] serde_json::Error),
+    Serialization(#[from] bincode::Error),
     /// Error originating from OS file systems or standard IO.
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
@@ -108,6 +108,26 @@ impl CompressionLevel {
     }
 }
 
+/// Comprehensive performance metrics tracking compression and decompression.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EafMetrics {
+    pub total_files: usize,
+    pub total_uncompressed_bytes: u64,
+    pub total_compressed_bytes: u64,
+
+    pub inline_files_count: usize,
+    pub inline_uncompressed_bytes: u64,
+    pub inline_compressed_bytes_no_dict: u64,
+    pub inline_compressed_bytes_with_dict: u64,
+
+    pub dictionary_trained: bool,
+    pub dictionary_training_time_ms: u128,
+    pub dictionary_size_bytes: usize,
+
+    pub decompression_latency_micro: u128,
+    pub failed_decodes: usize,
+}
+
 /// Represents the metadata record for an item in the archive.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ArchiveItem {
@@ -133,16 +153,19 @@ pub struct ArchiveItem {
     pub compressed_size: i64,
     /// Inlined compressed payload if <= 4KB.
     pub payload: Option<Vec<u8>>,
-    /// Payload algorithm: 0 = Zstd, 1 = LZ4.
+    /// Payload algorithm: 0 = Zstd, 1 = LZ4, 2 = Zstd with Dict.
     pub payload_algorithm: u8,
+    /// Associated dictionary ID for decoding, if payload_algorithm = 2 (Zstd with dict)
+    #[serde(default)]
+    pub dictionary_id: Option<i64>,
     /// Ordered list of chunks making up a large file.
     pub chunks: Vec<ItemChunkRef>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ItemChunkRef {
-    /// The hash of the unique chunk.
-    pub hash: String,
+    /// The 32-byte binary hash of the unique chunk.
+    pub hash: [u8; 32],
     /// Position within the uncompressed file.
     pub file_pos: u64,
     /// Size of this uncompressed chunk.
@@ -151,11 +174,21 @@ pub struct ItemChunkRef {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EafChunk {
-    /// Offset in the archive file.
+    /// Index of the block containing this chunk.
+    pub block_index: u32,
+    /// Offset of the chunk in the decompressed block.
+    pub block_offset: u32,
+    /// Size of this uncompressed chunk.
+    pub uncompressed_size: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EafBlock {
+    /// Position of the compressed block in the archive file.
     pub offset: u64,
-    /// Size of the compressed data in the archive.
+    /// Size of the compressed block.
     pub compressed_size: u64,
-    /// Size of the uncompressed data.
+    /// Size of the uncompressed block data.
     pub uncompressed_size: u64,
     /// Compression algorithm: 0 = Zstd, 1 = LZ4.
     pub algorithm: u8,
@@ -164,7 +197,11 @@ pub struct EafChunk {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct EafMetadata {
     pub items: Vec<ArchiveItem>,
-    pub chunks: HashMap<String, EafChunk>,
+    pub chunks: HashMap<[u8; 32], EafChunk>,
+    pub blocks: Vec<EafBlock>,
+    /// Maps dictionary ID to dictionary data
+    #[serde(default)]
+    pub dictionaries: HashMap<i64, Vec<u8>>,
 }
 
 /// Initializes database tables - Kept for compatibility as no-op.
@@ -188,7 +225,10 @@ pub fn read_metadata_from_file<R: std::io::Read + std::io::Seek>(
     reader.seek(SeekFrom::Start(0))?;
     reader.read_exact(&mut header)?;
 
-    if &header[0..4] != b"EAF\x02" {
+    let is_v4 = &header[0..4] == b"EAF\x04";
+    let is_v3 = &header[0..4] == b"EAF\x03";
+
+    if !is_v4 && !is_v3 {
         return Err(EafError::Format("Invalid EAF magic header".into()));
     }
 
@@ -204,9 +244,128 @@ pub fn read_metadata_from_file<R: std::io::Read + std::io::Seek>(
     let decompressed_metadata = zstd::bulk::decompress(&compressed_metadata, 100 * 1024 * 1024)
         .map_err(|e| EafError::Compression(format!("Failed to decompress metadata: {}", e)))?;
 
-    // Deserialize JSON
-    let metadata: EafMetadata = serde_json::from_slice(&decompressed_metadata)?;
-    Ok(metadata)
+    if is_v3 {
+        // Deserialize legacy Bincode format
+        let metadata: EafMetadata = bincode::deserialize(&decompressed_metadata)
+            .map_err(|e| EafError::Serialization(e))?;
+        return Ok(metadata);
+    }
+
+    // SQLite Metadata v4 processing
+    let temp_dir = std::env::temp_dir();
+    let temp_path = temp_dir.join(format!(
+        "eaf_meta_read_{}.db",
+        std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()
+    ));
+
+    std::fs::write(&temp_path, &decompressed_metadata)?;
+
+    let res = (|| -> EafResult<EafMetadata> {
+        let conn = rusqlite::Connection::open(&temp_path)?;
+        let mut metadata = EafMetadata::default();
+
+        // Load blocks
+        let mut stmt_block = conn.prepare(
+            "SELECT id, file_offset, compressed_size, uncompressed_size, algorithm FROM blocks ORDER BY id"
+        )?;
+        let block_iter = stmt_block.query_map([], |row| {
+            Ok(EafBlock {
+                offset: row.get::<_, i64>(1)? as u64,
+                compressed_size: row.get::<_, i64>(2)? as u64,
+                uncompressed_size: row.get::<_, i64>(3)? as u64,
+                algorithm: row.get::<_, i32>(4)? as u8,
+            })
+        })?;
+        for block in block_iter {
+            metadata.blocks.push(block?);
+        }
+
+        // Load chunks
+        let mut stmt_chunks = conn.prepare(
+            "SELECT hash, block_index, block_offset, uncompressed_size FROM chunks"
+        )?;
+        let chunk_iter = stmt_chunks.query_map([], |row| {
+            let hash_vec: Vec<u8> = row.get(0)?;
+            let mut hash = [0u8; 32];
+            hash.copy_from_slice(&hash_vec[..32]);
+            Ok((hash, EafChunk {
+                block_index: row.get::<_, i64>(1)? as u32,
+                block_offset: row.get::<_, i64>(2)? as u32,
+                uncompressed_size: row.get::<_, i64>(3)? as u32,
+            }))
+        })?;
+        for chunk in chunk_iter {
+            let (hash, eaf_chunk) = chunk?;
+            metadata.chunks.insert(hash, eaf_chunk);
+        }
+
+        // Load dictionaries
+        let mut stmt_dict = conn.prepare("SELECT id, data FROM dictionaries")?;
+        let dict_iter = stmt_dict.query_map([], |row| {
+            let id: i64 = row.get(0)?;
+            let data: Vec<u8> = row.get(1)?;
+            Ok((id, data))
+        })?;
+        for dict in dict_iter {
+            let (id, data) = dict?;
+            metadata.dictionaries.insert(id, data);
+        }
+
+        // Load items and their chunks
+        let mut stmt_items = conn.prepare(
+            "SELECT id, parent_id, kind, name, symlink_target, created_at, modified_at, accessed_at, size, compressed_size, payload, payload_algorithm, dictionary_id FROM items"
+        )?;
+        let item_iter = stmt_items.query_map([], |row| {
+            let id: i64 = row.get(0)?;
+            Ok(ArchiveItem {
+                id: Some(id),
+                parent_id: row.get(1)?,
+                kind: ItemKind::from(row.get::<_, i32>(2)?),
+                name: row.get(3)?,
+                symlink_target: row.get(4)?,
+                created_at: row.get(5)?,
+                modified_at: row.get(6)?,
+                accessed_at: row.get(7)?,
+                size: row.get(8)?,
+                compressed_size: row.get(9)?,
+                payload: row.get(10)?,
+                payload_algorithm: row.get::<_, i32>(11)? as u8,
+                dictionary_id: row.get(12)?,
+                chunks: Vec::new(),
+            })
+        })?;
+
+        let mut items = Vec::new();
+        for item_res in item_iter {
+            let mut item = item_res?;
+            let item_id = item.id.unwrap();
+
+            // Load item chunks
+            let mut stmt_item_chunks = conn.prepare(
+                "SELECT hash, file_pos, uncompressed_size FROM item_chunks WHERE item_id = ?1 ORDER BY position"
+            )?;
+            let item_chunk_iter = stmt_item_chunks.query_map(rusqlite::params![item_id], |row| {
+                let hash_vec: Vec<u8> = row.get(0)?;
+                let mut hash = [0u8; 32];
+                hash.copy_from_slice(&hash_vec[..32]);
+                Ok(ItemChunkRef {
+                    hash,
+                    file_pos: row.get::<_, i64>(1)? as u64,
+                    uncompressed_size: row.get::<_, i64>(2)? as u64,
+                })
+            })?;
+            for item_chunk in item_chunk_iter {
+                item.chunks.push(item_chunk?);
+            }
+            items.push(item);
+        }
+
+        metadata.items = items;
+        Ok(metadata)
+    })();
+
+    let _ = std::fs::remove_file(&temp_path);
+    res
 }
 
 /// Helper to write metadata to an EAF file.
@@ -219,21 +378,165 @@ pub fn write_metadata_to_file<W: std::io::Write + std::io::Seek>(
     // Get current offset for metadata
     let metadata_offset = writer.seek(SeekFrom::End(0))?;
 
-    // Serialize to JSON
-    let serialized = serde_json::to_vec(metadata)?;
+    let temp_dir = std::env::temp_dir();
+    let temp_path = temp_dir.join(format!(
+        "eaf_meta_write_{}.db",
+        std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()
+    ));
 
-    // Compress with Zstd
-    let compressed = zstd::bulk::compress(&serialized, 3)
-        .map_err(|e| EafError::Compression(format!("Failed to compress metadata: {}", e)))?;
+    let res = (|| -> EafResult<Vec<u8>> {
+        let conn = rusqlite::Connection::open(&temp_path)?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = OFF;
+             PRAGMA synchronous = OFF;
+             CREATE TABLE items (
+                 id INTEGER PRIMARY KEY,
+                 parent_id INTEGER NOT NULL,
+                 kind INTEGER NOT NULL,
+                 name TEXT NOT NULL,
+                 symlink_target TEXT,
+                 created_at INTEGER,
+                 modified_at INTEGER,
+                 accessed_at INTEGER,
+                 size INTEGER NOT NULL,
+                 compressed_size INTEGER NOT NULL,
+                 payload BLOB,
+                 payload_algorithm INTEGER NOT NULL,
+                 dictionary_id INTEGER
+             );
+             CREATE INDEX idx_items_parent ON items(parent_id);
+
+             CREATE TABLE item_chunks (
+                 item_id INTEGER NOT NULL,
+                 position INTEGER NOT NULL,
+                 hash BLOB NOT NULL,
+                 file_pos INTEGER NOT NULL,
+                 uncompressed_size INTEGER NOT NULL,
+                 PRIMARY KEY (item_id, position)
+             );
+
+             CREATE TABLE chunks (
+                 hash BLOB PRIMARY KEY,
+                 block_index INTEGER NOT NULL,
+                 block_offset INTEGER NOT NULL,
+                 uncompressed_size INTEGER NOT NULL
+             );
+
+             CREATE TABLE blocks (
+                 id INTEGER PRIMARY KEY,
+                 file_offset INTEGER NOT NULL,
+                 compressed_size INTEGER NOT NULL,
+                 uncompressed_size INTEGER NOT NULL,
+                 algorithm INTEGER NOT NULL
+             );
+
+             CREATE TABLE dictionaries (
+                 id INTEGER PRIMARY KEY,
+                 data BLOB NOT NULL
+             );"
+        )?;
+
+        conn.execute("BEGIN TRANSACTION;", [])?;
+
+        // Insert items and their chunks
+        let mut stmt_item = conn.prepare(
+            "INSERT INTO items (id, parent_id, kind, name, symlink_target, created_at, modified_at, accessed_at, size, compressed_size, payload, payload_algorithm, dictionary_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)"
+        )?;
+        let mut stmt_item_chunk = conn.prepare(
+            "INSERT INTO item_chunks (item_id, position, hash, file_pos, uncompressed_size)
+             VALUES (?1, ?2, ?3, ?4, ?5)"
+        )?;
+
+        for item in &metadata.items {
+            stmt_item.execute(rusqlite::params![
+                item.id,
+                item.parent_id,
+                item.kind as i32,
+                item.name,
+                item.symlink_target,
+                item.created_at,
+                item.modified_at,
+                item.accessed_at,
+                item.size,
+                item.compressed_size,
+                item.payload,
+                item.payload_algorithm as i32,
+                item.dictionary_id
+            ])?;
+
+            for (pos, chunk) in item.chunks.iter().enumerate() {
+                stmt_item_chunk.execute(rusqlite::params![
+                    item.id,
+                    pos as i64,
+                    chunk.hash.as_ref(),
+                    chunk.file_pos as i64,
+                    chunk.uncompressed_size as i64
+                ])?;
+            }
+        }
+
+        // Insert chunks
+        let mut stmt_chunk = conn.prepare(
+            "INSERT INTO chunks (hash, block_index, block_offset, uncompressed_size)
+             VALUES (?1, ?2, ?3, ?4)"
+        )?;
+        for (hash, chunk) in &metadata.chunks {
+            stmt_chunk.execute(rusqlite::params![
+                hash.as_ref(),
+                chunk.block_index as i64,
+                chunk.block_offset as i64,
+                chunk.uncompressed_size as i64
+            ])?;
+        }
+
+        // Insert blocks
+        let mut stmt_block = conn.prepare(
+            "INSERT INTO blocks (id, file_offset, compressed_size, uncompressed_size, algorithm)
+             VALUES (?1, ?2, ?3, ?4, ?5)"
+        )?;
+        for (idx, block) in metadata.blocks.iter().enumerate() {
+            stmt_block.execute(rusqlite::params![
+                idx as i64,
+                block.offset as i64,
+                block.compressed_size as i64,
+                block.uncompressed_size as i64,
+                block.algorithm as i32
+            ])?;
+        }
+
+        // Insert dictionaries
+        let mut stmt_dict = conn.prepare(
+            "INSERT INTO dictionaries (id, data) VALUES (?1, ?2)"
+        )?;
+        for (id, dict) in &metadata.dictionaries {
+            stmt_dict.execute(rusqlite::params![
+                id,
+                dict
+            ])?;
+        }
+
+        conn.execute("COMMIT TRANSACTION;", [])?;
+
+        let db_bytes = std::fs::read(&temp_path)?;
+        Ok(db_bytes)
+    })();
+
+    let _ = std::fs::remove_file(&temp_path);
+    let db_bytes = res?;
+
+    // Compress database bytes with Zstd (compression level 3)
+    let compressed = zstd::bulk::compress(&db_bytes, 3)
+        .map_err(|e| EafError::Compression(format!("Failed to compress metadata database: {}", e)))?;
 
     let metadata_len = compressed.len() as u64;
 
-    // Write compressed metadata
+    // Write compressed metadata to the end of the file
     writer.write_all(&compressed)?;
 
     // Go back to start and write header
     writer.seek(SeekFrom::Start(0))?;
-    writer.write_all(b"EAF\x02")?;
+    writer.write_all(b"EAF\x04")?;
     writer.write_all(&metadata_offset.to_le_bytes())?;
     writer.write_all(&metadata_len.to_le_bytes())?;
 
@@ -265,6 +568,7 @@ fn list_items_fpc_pack(conn: &rusqlite::Connection) -> EafResult<Vec<ArchiveItem
             compressed_size: row.get(4)?,
             payload: None,
             payload_algorithm: 0,
+            dictionary_id: None,
             chunks: Vec::new(),
         })
     })?;

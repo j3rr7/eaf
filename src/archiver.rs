@@ -1,7 +1,7 @@
 use crate::{
-    ArchiveItem, CompressionLevel, EafChunk, EafError, EafMetadata, EafResult, ItemChunkRef,
+    ArchiveItem, CompressionLevel, EafChunk, EafBlock, EafError, EafMetadata, EafResult, ItemChunkRef,
     ItemKind, ProgressCallback, ProgressEvent, read_metadata_from_file, traversal::ScannedItem,
-    write_metadata_to_file,
+    write_metadata_to_file, EafMetrics,
 };
 use log::{debug, info};
 use rayon::prelude::*;
@@ -11,13 +11,45 @@ use std::io::{BufWriter, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
-struct CompressedChunk {
+struct RawChunk {
     item_id: i64,
-    file_pos: i64,
+    file_pos: u64,
+    hash: [u8; 32],
     data: Vec<u8>,
-    uncompressed_size: usize,
-    hash: String,
-    algorithm: i32,
+}
+
+struct BlockCache {
+    block_index: u32,
+    data: Vec<u8>,
+}
+
+fn compress_block(data: &[u8], level: CompressionLevel) -> EafResult<(Vec<u8>, u8)> {
+    match level {
+        CompressionLevel::Fast => {
+            let comp = lz4_flex::block::compress_prepend_size(data);
+            Ok((comp, 1))
+        }
+        level => {
+            let mut compressor = zstd::bulk::Compressor::new(level.to_zstd_level())
+                .map_err(|e| EafError::Compression(e.to_string()))?;
+            let comp = compressor
+                .compress(data)
+                .map_err(|e| EafError::Compression(e.to_string()))?;
+            Ok((comp, 0))
+        }
+    }
+}
+
+fn decompress_block(compressed: &[u8], algorithm: u8) -> EafResult<Vec<u8>> {
+    if algorithm == 1 {
+        lz4_flex::block::decompress_size_prepended(compressed)
+            .map_err(|e| EafError::Compression(e.to_string()))
+    } else {
+        let mut decompressed = Vec::new();
+        zstd::stream::copy_decode(compressed, &mut decompressed)
+            .map_err(|e| EafError::Compression(e.to_string()))?;
+        Ok(decompressed)
+    }
 }
 
 /// The main pipeline coordinator responsible for creating archives, incrementally updating them,
@@ -27,6 +59,7 @@ pub struct Archiver {
     compression_level: CompressionLevel,
     progress_callback: Option<ProgressCallback>,
     max_extraction_size: Option<u64>,
+    pub metrics: std::sync::Mutex<crate::EafMetrics>,
 }
 
 impl Archiver {
@@ -37,6 +70,7 @@ impl Archiver {
             compression_level: CompressionLevel::Normal,
             progress_callback: None,
             max_extraction_size: None,
+            metrics: std::sync::Mutex::new(crate::EafMetrics::default()),
         }
     }
 
@@ -63,6 +97,7 @@ impl Archiver {
 
     /// Archives a list of scanned items into the container. This performs a complete clean archive.
     pub fn archive(&mut self, items: &[ScannedItem]) -> EafResult<()> {
+        *self.metrics.lock().unwrap() = EafMetrics::default();
         let mut path_to_id = HashMap::new();
         path_to_id.insert(PathBuf::new(), 0i64);
 
@@ -102,6 +137,8 @@ impl Archiver {
         self.process_and_write(
             &mut final_items,
             &mut metadata.chunks,
+            &mut metadata.blocks,
+            &mut metadata.dictionaries,
             file_tasks,
             &mut file,
         )?;
@@ -119,6 +156,7 @@ impl Archiver {
     /// identifies files that are new, modified (based on modification timestamps), or deleted,
     /// executes deletions, updates modified metadata, inserts new items, and cleans up orphaned chunks.
     pub fn update(&mut self, items: &[ScannedItem]) -> EafResult<()> {
+        *self.metrics.lock().unwrap() = EafMetrics::default();
         info!("Performing incremental update...");
         if !self.archive_path.exists() {
             return self.archive(items);
@@ -194,28 +232,54 @@ impl Archiver {
 
         let mut new_metadata = EafMetadata::default();
 
-        // Copy preserved chunks directly (Zero-decompression Copy Compaction)
+        let mut old_block_to_new_block_index = HashMap::new();
+
+        // Copy preserved blocks directly (Zero-decompression Copy Compaction)
+        for item in &preserved_items {
+            if item.kind == ItemKind::File && item.payload.is_none() {
+                for chunk_ref in &item.chunks {
+                    if let Some(old_chunk) = old_metadata.chunks.get(&chunk_ref.hash) {
+                        let old_block_idx = old_chunk.block_index;
+                        if !old_block_to_new_block_index.contains_key(&old_block_idx) {
+                            if let Some(old_block) = old_metadata.blocks.get(old_block_idx as usize) {
+                                old_file.seek(std::io::SeekFrom::Start(old_block.offset))?;
+                                let mut buffer = vec![0u8; old_block.compressed_size as usize];
+                                old_file.read_exact(&mut buffer)?;
+
+                                let new_offset = new_file.seek(std::io::SeekFrom::End(0))?;
+                                new_file.write_all(&buffer)?;
+
+                                let new_block_idx = new_metadata.blocks.len() as u32;
+                                new_metadata.blocks.push(EafBlock {
+                                    offset: new_offset,
+                                    compressed_size: old_block.compressed_size,
+                                    uncompressed_size: old_block.uncompressed_size,
+                                    algorithm: old_block.algorithm,
+                                });
+                                old_block_to_new_block_index.insert(old_block_idx, new_block_idx);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Map chunks to new blocks
         for item in &preserved_items {
             if item.kind == ItemKind::File && item.payload.is_none() {
                 for chunk_ref in &item.chunks {
                     if !new_metadata.chunks.contains_key(&chunk_ref.hash) {
                         if let Some(old_chunk) = old_metadata.chunks.get(&chunk_ref.hash) {
-                            old_file.seek(std::io::SeekFrom::Start(old_chunk.offset))?;
-                            let mut buffer = vec![0u8; old_chunk.compressed_size as usize];
-                            old_file.read_exact(&mut buffer)?;
-
-                            let new_offset = new_file.seek(std::io::SeekFrom::End(0))?;
-                            new_file.write_all(&buffer)?;
-
-                            new_metadata.chunks.insert(
-                                chunk_ref.hash.clone(),
-                                EafChunk {
-                                    offset: new_offset,
-                                    compressed_size: old_chunk.compressed_size,
-                                    uncompressed_size: old_chunk.uncompressed_size,
-                                    algorithm: old_chunk.algorithm,
-                                },
-                            );
+                            if let Some(&new_block_idx) = old_block_to_new_block_index.get(&old_chunk.block_index) {
+                                new_metadata.chunks.insert(
+                                    chunk_ref.hash,
+                                    EafChunk {
+                                        block_index: new_block_idx,
+                                        block_offset: old_chunk.block_offset,
+                                        uncompressed_size: old_chunk.uncompressed_size,
+                                    },
+                                );
+                            }
                         }
                     }
                 }
@@ -280,6 +344,8 @@ impl Archiver {
         self.process_and_write(
             &mut final_items,
             &mut new_metadata.chunks,
+            &mut new_metadata.blocks,
+            &mut new_metadata.dictionaries,
             file_tasks,
             &mut new_file,
         )?;
@@ -297,6 +363,7 @@ impl Archiver {
     /// Adds new items or overwrites/updates existing file items in the archive.
     /// This is an additive merge operation, leaving other items untouched.
     pub fn add(&mut self, items: &[ScannedItem]) -> EafResult<()> {
+        *self.metrics.lock().unwrap() = EafMetrics::default();
         if !self.archive_path.exists() {
             return self.archive(items);
         }
@@ -358,28 +425,54 @@ impl Archiver {
 
         let mut new_metadata = EafMetadata::default();
 
-        // Copy preserved chunks directly
+        let mut old_block_to_new_block_index = HashMap::new();
+
+        // Copy preserved blocks directly
+        for item in &preserved_items {
+            if item.kind == ItemKind::File && item.payload.is_none() {
+                for chunk_ref in &item.chunks {
+                    if let Some(old_chunk) = old_metadata.chunks.get(&chunk_ref.hash) {
+                        let old_block_idx = old_chunk.block_index;
+                        if !old_block_to_new_block_index.contains_key(&old_block_idx) {
+                            if let Some(old_block) = old_metadata.blocks.get(old_block_idx as usize) {
+                                old_file.seek(std::io::SeekFrom::Start(old_block.offset))?;
+                                let mut buffer = vec![0u8; old_block.compressed_size as usize];
+                                old_file.read_exact(&mut buffer)?;
+
+                                let new_offset = new_file.seek(std::io::SeekFrom::End(0))?;
+                                new_file.write_all(&buffer)?;
+
+                                let new_block_idx = new_metadata.blocks.len() as u32;
+                                new_metadata.blocks.push(EafBlock {
+                                    offset: new_offset,
+                                    compressed_size: old_block.compressed_size,
+                                    uncompressed_size: old_block.uncompressed_size,
+                                    algorithm: old_block.algorithm,
+                                });
+                                old_block_to_new_block_index.insert(old_block_idx, new_block_idx);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Map chunks to new blocks
         for item in &preserved_items {
             if item.kind == ItemKind::File && item.payload.is_none() {
                 for chunk_ref in &item.chunks {
                     if !new_metadata.chunks.contains_key(&chunk_ref.hash) {
                         if let Some(old_chunk) = old_metadata.chunks.get(&chunk_ref.hash) {
-                            old_file.seek(std::io::SeekFrom::Start(old_chunk.offset))?;
-                            let mut buffer = vec![0u8; old_chunk.compressed_size as usize];
-                            old_file.read_exact(&mut buffer)?;
-
-                            let new_offset = new_file.seek(std::io::SeekFrom::End(0))?;
-                            new_file.write_all(&buffer)?;
-
-                            new_metadata.chunks.insert(
-                                chunk_ref.hash.clone(),
-                                EafChunk {
-                                    offset: new_offset,
-                                    compressed_size: old_chunk.compressed_size,
-                                    uncompressed_size: old_chunk.uncompressed_size,
-                                    algorithm: old_chunk.algorithm,
-                                },
-                            );
+                            if let Some(&new_block_idx) = old_block_to_new_block_index.get(&old_chunk.block_index) {
+                                new_metadata.chunks.insert(
+                                    chunk_ref.hash,
+                                    EafChunk {
+                                        block_index: new_block_idx,
+                                        block_offset: old_chunk.block_offset,
+                                        uncompressed_size: old_chunk.uncompressed_size,
+                                    },
+                                );
+                            }
                         }
                     }
                 }
@@ -443,6 +536,8 @@ impl Archiver {
         self.process_and_write(
             &mut final_items,
             &mut new_metadata.chunks,
+            &mut new_metadata.blocks,
+            &mut new_metadata.dictionaries,
             file_tasks,
             &mut new_file,
         )?;
@@ -481,7 +576,9 @@ impl Archiver {
     fn process_and_write(
         &self,
         final_items: &mut [ArchiveItem],
-        new_chunks: &mut HashMap<String, EafChunk>,
+        new_chunks: &mut HashMap<[u8; 32], EafChunk>,
+        new_blocks: &mut Vec<EafBlock>,
+        _dictionaries: &mut HashMap<i64, Vec<u8>>,
         file_tasks: Vec<(i64, PathBuf)>,
         file: &mut File,
     ) -> EafResult<()> {
@@ -490,56 +587,28 @@ impl Archiver {
         }
 
         let mut file_info = HashMap::new();
-        let mut inline_tasks = Vec::new();
         let mut regular_tasks = Vec::new();
 
         for &(item_id, ref path) in &file_tasks {
             if let Ok(meta) = std::fs::metadata(path) {
                 let size = meta.len();
                 file_info.insert(item_id, (path.clone(), size));
-                if size <= 4096 {
-                    inline_tasks.push((item_id, path.clone()));
-                } else {
-                    regular_tasks.push((item_id, path.clone()));
-                }
+                regular_tasks.push((item_id, path.clone()));
             }
         }
 
-        let compression_lvl = self.compression_level;
-
-        // Process inline files (parallel compression using Rayon)
-        let compressed_inlines: Vec<EafResult<(i64, Vec<u8>, i32)>> = inline_tasks
-            .into_par_iter()
-            .map(|(item_id, path)| {
-                let mut f = File::open(&path)?;
-                let mut buffer = Vec::new();
-                f.read_to_end(&mut buffer)?;
-
-                let (compressed_data, algo) = match compression_lvl {
-                    CompressionLevel::Fast => {
-                        let comp = lz4_flex::block::compress_prepend_size(&buffer);
-                        (comp, 1i32)
-                    }
-                    level => {
-                        let mut compressor = zstd::bulk::Compressor::new(level.to_zstd_level())
-                            .map_err(|e| EafError::Compression(e.to_string()))?;
-                        let comp = compressor
-                            .compress(&buffer)
-                            .map_err(|e| EafError::Compression(e.to_string()))?;
-                        (comp, 0i32)
-                    }
-                };
-
-                Ok((item_id, compressed_data, algo))
-            })
-            .collect();
-
-        let compressed_inlines: Vec<(i64, Vec<u8>, i32)> = compressed_inlines
-            .into_iter()
-            .collect::<EafResult<Vec<_>>>()?;
+        // For all newly processed files, ensure payload fields are None (Phase 3 fragment packing)
+        for &(item_id, _) in &regular_tasks {
+            if let Some(item) = final_items.iter_mut().find(|it| it.id == Some(item_id)) {
+                item.payload = None;
+                item.payload_algorithm = 0;
+                item.dictionary_id = None;
+                item.chunks.clear();
+            }
+        }
 
         // Compress regular files in parallel via channel
-        let (tx_sender, rx_receiver) = mpsc::sync_channel::<EafResult<CompressedChunk>>(64);
+        let (tx_sender, rx_receiver) = mpsc::sync_channel::<EafResult<RawChunk>>(64);
 
         if !regular_tasks.is_empty() {
             let regular_tasks_spawn = regular_tasks.clone();
@@ -549,67 +618,63 @@ impl Archiver {
                     .for_each(|(item_id, path)| {
                         let res = (|| -> EafResult<()> {
                             let mut f = File::open(&path)?;
-                            let mut buffer = vec![0u8; 8 * 1024 * 1024]; // 8MB buffer
-                            let mut absolute_offset = 0i64;
+                            let size = f.metadata()?.len();
 
-                            loop {
-                                let mut bytes_read = 0;
-                                while bytes_read < buffer.len() {
-                                    let n = f.read(&mut buffer[bytes_read..])?;
-                                    if n == 0 {
+                            if size == 0 {
+                                return Ok(());
+                            } else if size <= 16384 {
+                                let mut data = Vec::new();
+                                f.read_to_end(&mut data)?;
+                                let hash = *blake3::hash(&data).as_bytes();
+                                tx_sender.send(Ok(RawChunk {
+                                    item_id,
+                                    file_pos: 0,
+                                    hash,
+                                    data,
+                                })).map_err(|_| EafError::Other("Channel send failed".into()))?;
+                            } else {
+                                let mut buffer = vec![0u8; 8 * 1024 * 1024]; // 8MB buffer
+                                let mut absolute_offset = 0u64;
+
+                                loop {
+                                    let mut bytes_read = 0;
+                                    while bytes_read < buffer.len() {
+                                        let n = f.read(&mut buffer[bytes_read..])?;
+                                        if n == 0 {
+                                            break;
+                                        }
+                                        bytes_read += n;
+                                    }
+
+                                    if bytes_read == 0 {
                                         break;
                                     }
-                                    bytes_read += n;
-                                }
 
-                                if bytes_read == 0 {
-                                    break;
-                                }
+                                    let block_data = &buffer[..bytes_read];
+                                    let chunker =
+                                        fastcdc::v2020::FastCDC::new(block_data, 16384, 65536, 262144);
+                                    for chunk in chunker {
+                                        let chunk_start = chunk.offset;
+                                        let chunk_len = chunk.length;
+                                        let data = &block_data[chunk_start..chunk_start + chunk_len];
+                                        let hash = *blake3::hash(data).as_bytes();
 
-                                let block_data = &buffer[..bytes_read];
-                                let chunker =
-                                    fastcdc::v2020::FastCDC::new(block_data, 16384, 65536, 262144);
-                                for chunk in chunker {
-                                    let chunk_start = chunk.offset;
-                                    let chunk_len = chunk.length;
-                                    let data = &block_data[chunk_start..chunk_start + chunk_len];
-                                    let hash_str = blake3::hash(data).to_hex().to_string();
-
-                                    let (compressed_data, algo) = match compression_lvl {
-                                        CompressionLevel::Fast => {
-                                            let comp = lz4_flex::block::compress_prepend_size(data);
-                                            (comp, 1i32)
-                                        }
-                                        level => {
-                                            let mut compressor =
-                                                zstd::bulk::Compressor::new(level.to_zstd_level())
-                                                    .map_err(|e| {
-                                                        EafError::Compression(e.to_string())
-                                                    })?;
-                                            let comp = compressor.compress(data).map_err(|e| {
-                                                EafError::Compression(e.to_string())
+                                        tx_sender
+                                            .send(Ok(RawChunk {
+                                                item_id,
+                                                file_pos: absolute_offset + chunk_start as u64,
+                                                hash,
+                                                data: data.to_vec(),
+                                            }))
+                                            .map_err(|_| {
+                                                EafError::Other("Channel send failed".into())
                                             })?;
-                                            (comp, 0i32)
-                                        }
-                                    };
+                                    }
 
-                                    tx_sender
-                                        .send(Ok(CompressedChunk {
-                                            item_id,
-                                            file_pos: absolute_offset + chunk_start as i64,
-                                            data: compressed_data,
-                                            uncompressed_size: chunk_len,
-                                            hash: hash_str,
-                                            algorithm: algo,
-                                        }))
-                                        .map_err(|_| {
-                                            EafError::Other("Channel send failed".into())
-                                        })?;
-                                }
-
-                                absolute_offset += bytes_read as i64;
-                                if bytes_read < buffer.len() {
-                                    break;
+                                    absolute_offset += bytes_read as u64;
+                                    if bytes_read < buffer.len() {
+                                        break;
+                                    }
                                 }
                             }
                             Ok(())
@@ -622,55 +687,67 @@ impl Archiver {
             });
         }
 
-        // Store inline payloads in metadata
-        for (item_id, compressed_payload, payload_algo) in compressed_inlines {
-            if let Some(item) = final_items.iter_mut().find(|it| it.id == Some(item_id)) {
-                item.payload = Some(compressed_payload.clone());
-                item.payload_algorithm = payload_algo as u8;
-                item.compressed_size = compressed_payload.len() as i64;
-                item.chunks.clear(); // Inline files do not use chunks
-            }
+        // Dual-queue block packing
+        let mut regular_active_buffer = Vec::new();
+        let mut regular_active_chunks = Vec::new();
 
-            if let Some(ref cb) = self.progress_callback {
-                if let Some((path, size)) = file_info.get(&item_id) {
-                    cb(&ProgressEvent {
-                        file_path: path.clone(),
-                        bytes_written: *size,
-                        total_size: *size,
-                        is_completed: true,
-                    });
+        let mut fragment_active_buffer = Vec::new();
+        let mut fragment_active_chunks = Vec::new();
+
+        let mut active_hashes = HashSet::new();
+
+        let mut fragment_files_count = 0;
+        let mut fragment_uncompressed_bytes = 0;
+
+        for &(item_id, _) in &regular_tasks {
+            if let Some((_, size)) = file_info.get(&item_id) {
+                if *size <= 16384 {
+                    fragment_files_count += 1;
+                    fragment_uncompressed_bytes += *size;
                 }
             }
         }
 
-        // For regular files, ensure Payload column is set to None
-        for &(item_id, _) in &regular_tasks {
-            if let Some(item) = final_items.iter_mut().find(|it| it.id == Some(item_id)) {
-                item.payload = None;
-                item.chunks.clear();
-            }
-        }
-
-        // Write regular file chunks
         if !regular_tasks.is_empty() {
             while let Ok(res) = rx_receiver.recv() {
                 let chunk = res?;
 
-                let exists = new_chunks.contains_key(&chunk.hash);
+                let exists = new_chunks.contains_key(&chunk.hash) || active_hashes.contains(&chunk.hash);
                 if !exists {
-                    let offset = file.seek(std::io::SeekFrom::End(0))?;
-                    file.write_all(&chunk.data)?;
-                    let comp_size = chunk.data.len() as u64;
+                    active_hashes.insert(chunk.hash);
+                    let is_fragment = chunk.data.len() < 16384;
 
-                    new_chunks.insert(
-                        chunk.hash.clone(),
-                        EafChunk {
-                            offset,
-                            compressed_size: comp_size,
-                            uncompressed_size: chunk.uncompressed_size as u64,
-                            algorithm: chunk.algorithm as u8,
-                        },
-                    );
+                    if is_fragment {
+                        let offset = fragment_active_buffer.len() as u32;
+                        fragment_active_buffer.extend_from_slice(&chunk.data);
+                        fragment_active_chunks.push((chunk.hash, offset, chunk.data.len() as u32));
+
+                        if fragment_active_buffer.len() >= 128 * 1024 {
+                            self.write_block_helper(
+                                &mut fragment_active_buffer,
+                                &mut fragment_active_chunks,
+                                new_blocks,
+                                new_chunks,
+                                &mut active_hashes,
+                                file,
+                            )?;
+                        }
+                    } else {
+                        let offset = regular_active_buffer.len() as u32;
+                        regular_active_buffer.extend_from_slice(&chunk.data);
+                        regular_active_chunks.push((chunk.hash, offset, chunk.data.len() as u32));
+
+                        if regular_active_buffer.len() >= 2 * 1024 * 1024 {
+                            self.write_block_helper(
+                                &mut regular_active_buffer,
+                                &mut regular_active_chunks,
+                                new_blocks,
+                                new_chunks,
+                                &mut active_hashes,
+                                file,
+                            )?;
+                        }
+                    }
                 }
 
                 if let Some(item) = final_items
@@ -678,9 +755,9 @@ impl Archiver {
                     .find(|it| it.id == Some(chunk.item_id))
                 {
                     item.chunks.push(ItemChunkRef {
-                        hash: chunk.hash.clone(),
-                        file_pos: chunk.file_pos as u64,
-                        uncompressed_size: chunk.uncompressed_size as u64,
+                        hash: chunk.hash,
+                        file_pos: chunk.file_pos,
+                        uncompressed_size: chunk.data.len() as u64,
                     });
                 }
 
@@ -688,9 +765,9 @@ impl Archiver {
                     if let Some((path, total_size)) = file_info.get(&chunk.item_id) {
                         cb(&ProgressEvent {
                             file_path: path.clone(),
-                            bytes_written: (chunk.file_pos + chunk.uncompressed_size as i64) as u64,
+                            bytes_written: chunk.file_pos + chunk.data.len() as u64,
                             total_size: *total_size,
-                            is_completed: (chunk.file_pos + chunk.uncompressed_size as i64) as u64
+                            is_completed: chunk.file_pos + chunk.data.len() as u64
                                 >= *total_size,
                         });
                     }
@@ -698,17 +775,59 @@ impl Archiver {
             }
         }
 
-        // Calculate and save compressed_size for large files
+        // Flush remaining active blocks
+        self.write_block_helper(
+            &mut fragment_active_buffer,
+            &mut fragment_active_chunks,
+            new_blocks,
+            new_chunks,
+            &mut active_hashes,
+            file,
+        )?;
+
+        self.write_block_helper(
+            &mut regular_active_buffer,
+            &mut regular_active_chunks,
+            new_blocks,
+            new_chunks,
+            &mut active_hashes,
+            file,
+        )?;
+
+        // Calculate and save compressed_size for all files (proportional estimation)
         for item_id in file_info.keys() {
             if let Some(item) = final_items.iter_mut().find(|it| it.id == Some(*item_id)) {
-                if item.payload.is_none() {
-                    let mut comp_sz = 0u64;
-                    for chunk_ref in &item.chunks {
-                        if let Some(c) = new_chunks.get(&chunk_ref.hash) {
-                            comp_sz += c.compressed_size;
+                let mut comp_sz = 0.0f64;
+                for chunk_ref in &item.chunks {
+                    if let Some(c) = new_chunks.get(&chunk_ref.hash) {
+                        if let Some(block) = new_blocks.get(c.block_index as usize) {
+                            if block.uncompressed_size > 0 {
+                                let ratio = block.compressed_size as f64 / block.uncompressed_size as f64;
+                                comp_sz += c.uncompressed_size as f64 * ratio;
+                            }
                         }
                     }
-                    item.compressed_size = comp_sz as i64;
+                }
+                item.compressed_size = comp_sz.round() as i64;
+            }
+        }
+
+        // Populate metrics
+        if let Ok(mut m) = self.metrics.lock() {
+            m.total_files = file_tasks.len();
+            m.inline_files_count = fragment_files_count;
+            m.inline_uncompressed_bytes = fragment_uncompressed_bytes as u64;
+            m.dictionary_trained = false;
+            m.dictionary_training_time_ms = 0;
+            m.dictionary_size_bytes = 0;
+            m.inline_compressed_bytes_with_dict = 0;
+            m.inline_compressed_bytes_no_dict = 0;
+
+            // Accumulate total uncompressed & compressed bytes for processed files
+            for &(item_id, _) in &file_tasks {
+                if let Some(item) = final_items.iter().find(|it| it.id == Some(item_id)) {
+                    m.total_uncompressed_bytes += item.size as u64;
+                    m.total_compressed_bytes += item.compressed_size as u64;
                 }
             }
         }
@@ -755,21 +874,54 @@ impl Archiver {
         &self,
         compressed: &[u8],
         algorithm: i32,
+        dictionary_id: Option<i64>,
+        metadata: &EafMetadata,
+        expected_size: usize,
         mut writer: impl std::io::Write,
     ) -> EafResult<()> {
-        if algorithm == 1 {
-            let uncompressed = lz4_flex::block::decompress_size_prepended(compressed)
-                .map_err(|e| EafError::Compression(e.to_string()))?;
-            writer.write_all(&uncompressed)?;
+        let start = std::time::Instant::now();
+        let decomp_res = (|| -> EafResult<()> {
+            if algorithm == 1 {
+                let uncompressed = lz4_flex::block::decompress_size_prepended(compressed)
+                    .map_err(|e| EafError::Compression(e.to_string()))?;
+                writer.write_all(&uncompressed)?;
+            } else if algorithm == 2 {
+                let dict_id = dictionary_id.ok_or_else(|| {
+                    EafError::Compression("Dictionary ID missing for algorithm 2 payload".into())
+                })?;
+                let dict_data = metadata.dictionaries.get(&dict_id).ok_or_else(|| {
+                    EafError::Compression(format!("Dictionary ID {} not found in metadata", dict_id))
+                })?;
+                let mut decompressor = zstd::bulk::Decompressor::with_dictionary(dict_data)
+                    .map_err(|e| EafError::Compression(e.to_string()))?;
+                let decompressed = decompressor.decompress(compressed, expected_size)
+                    .map_err(|e| EafError::Compression(e.to_string()))?;
+                writer.write_all(&decompressed)?;
+            } else {
+                zstd::stream::copy_decode(compressed, &mut writer)
+                    .map_err(|e| EafError::Compression(e.to_string()))?;
+            }
+            Ok(())
+        })();
+
+        if decomp_res.is_err() {
+            if let Ok(mut m) = self.metrics.lock() {
+                m.failed_decodes += 1;
+            }
         } else {
-            zstd::stream::copy_decode(compressed, &mut writer)
-                .map_err(|e| EafError::Compression(e.to_string()))?;
+            let elapsed = start.elapsed().as_micros();
+            if let Ok(mut m) = self.metrics.lock() {
+                m.decompression_latency_micro += elapsed;
+            }
         }
-        Ok(())
+        decomp_res
     }
 
     /// Extracts all items from the archive container to the specified destination directory.
     pub fn extract_all(&self, output_dir: &Path) -> EafResult<()> {
+        if let Ok(mut m) = self.metrics.lock() {
+            *m = EafMetrics::default();
+        }
         info!("Extracting all items to {}", output_dir.display());
         std::fs::create_dir_all(output_dir)?;
         let canonical_output_dir = std::fs::canonicalize(output_dir)?;
@@ -819,6 +971,7 @@ impl Archiver {
         sorted_items.sort_by_key(|item| item.id);
 
         let mut total_extracted_bytes = 0u64;
+        let mut cache = None;
 
         for item in sorted_items {
             let parent_path = id_to_path.get(&item.parent_id).ok_or_else(|| {
@@ -844,7 +997,7 @@ impl Archiver {
                             ));
                         }
                     }
-                    self.extract_file_internal(&item, &metadata, &mut file, &current_path)?;
+                    self.extract_file_internal(&item, &metadata, &mut file, &current_path, &mut cache)?;
                 }
                 ItemKind::Symlink => {
                     debug!("Restoring symlink: {}", current_path.display());
@@ -880,6 +1033,9 @@ impl Archiver {
 
     /// Extracts a single file by its database ID to the specified target directory.
     pub fn extract_single(&self, item_id: i64, output_dir: &Path) -> EafResult<()> {
+        if let Ok(mut m) = self.metrics.lock() {
+            *m = EafMetrics::default();
+        }
         let mut file = File::open(&self.archive_path)?;
         let mut magic = [0u8; 16];
         let n = file.read(&mut magic).unwrap_or(0);
@@ -945,7 +1101,8 @@ impl Archiver {
         Self::validate_safe_path(&canonical_output_dir, &current_path)?;
 
         info!("Extracting single file: {}", current_path.display());
-        self.extract_file_internal(item, &metadata, &mut file, &current_path)?;
+        let mut cache = None;
+        self.extract_file_internal(item, &metadata, &mut file, &current_path, &mut cache)?;
         self.restore_timestamps(&current_path, item)?;
 
         Ok(())
@@ -957,10 +1114,11 @@ impl Archiver {
         item_id: i64,
         mut writer: W,
     ) -> EafResult<()> {
-        self.extract_file_data(item_id, &mut writer)
+        let mut cache = None;
+        self.extract_file_data(item_id, &mut writer, &mut cache)
     }
 
-    fn extract_file_data(&self, item_id: i64, writer: &mut dyn std::io::Write) -> EafResult<()> {
+    fn extract_file_data(&self, item_id: i64, writer: &mut dyn std::io::Write, cache: &mut Option<BlockCache>) -> EafResult<()> {
         let mut file = File::open(&self.archive_path)?;
         let mut magic = [0u8; 16];
         let n = file.read(&mut magic).unwrap_or(0);
@@ -1008,6 +1166,9 @@ impl Archiver {
                 self.decompress_payload(
                     &compressed_data[..],
                     item.payload_algorithm as i32,
+                    item.dictionary_id,
+                    &metadata,
+                    item.size as usize,
                     &mut *writer,
                 )?;
                 if let Some(ref cb) = self.progress_callback {
@@ -1027,20 +1188,44 @@ impl Archiver {
             for chunk_ref in &item.chunks {
                 let chunk = metadata.chunks.get(&chunk_ref.hash).ok_or_else(|| {
                     EafError::Format(format!(
-                        "Chunk hash {} not found in metadata",
+                        "Chunk hash {:?} not found in metadata",
                         chunk_ref.hash
                     ))
                 })?;
 
-                file.seek(std::io::SeekFrom::Start(chunk.offset))?;
-                let mut compressed_data = vec![0u8; chunk.compressed_size as usize];
-                file.read_exact(&mut compressed_data)?;
+                let block_index = chunk.block_index;
+                let need_load = match cache {
+                    Some(c) => c.block_index != block_index,
+                    None => true,
+                };
 
-                self.decompress_payload(
-                    &compressed_data[..],
-                    chunk.algorithm as i32,
-                    &mut *writer,
-                )?;
+                if need_load {
+                    let block = metadata.blocks.get(block_index as usize).ok_or_else(|| {
+                        EafError::Format(format!("Block index {} not found in metadata", block_index))
+                    })?;
+
+                    file.seek(std::io::SeekFrom::Start(block.offset))?;
+                    let mut compressed_data = vec![0u8; block.compressed_size as usize];
+                    file.read_exact(&mut compressed_data)?;
+
+                    let decompressed_data = decompress_block(&compressed_data, block.algorithm)?;
+                    *cache = Some(BlockCache {
+                        block_index,
+                        data: decompressed_data,
+                    });
+                }
+
+                let cache_ref = cache.as_ref().unwrap();
+                let start = chunk.block_offset as usize;
+                let end = start + chunk.uncompressed_size as usize;
+                if end > cache_ref.data.len() {
+                    return Err(EafError::Format(format!(
+                        "Chunk offset/size {}/{} exceeds decompressed block size {}",
+                        start, chunk.uncompressed_size, cache_ref.data.len()
+                    )));
+                }
+
+                writer.write_all(&cache_ref.data[start..end])?;
 
                 bytes_written += chunk_ref.uncompressed_size;
 
@@ -1088,6 +1273,7 @@ impl Archiver {
                 compressed_size: row.get(4)?,
                 payload: None,
                 payload_algorithm: 0,
+                dictionary_id: None,
                 chunks: Vec::new(),
             })
         })?;
@@ -1168,6 +1354,7 @@ impl Archiver {
                 compressed_size: 0,
                 payload: None,
                 payload_algorithm: 0,
+                dictionary_id: None,
                 chunks: Vec::new(),
             })
         })?;
@@ -1281,6 +1468,7 @@ impl Archiver {
         metadata: &EafMetadata,
         file_reader: &mut File,
         path: &Path,
+        cache: &mut Option<BlockCache>,
     ) -> EafResult<()> {
         if let Some(ref compressed_data) = item.payload {
             let output_file = File::create(path)?;
@@ -1289,6 +1477,9 @@ impl Archiver {
             self.decompress_payload(
                 &compressed_data[..],
                 item.payload_algorithm as i32,
+                item.dictionary_id,
+                metadata,
+                item.size as usize,
                 &mut writer,
             )?;
             writer.flush()?;
@@ -1313,16 +1504,49 @@ impl Archiver {
         for chunk_ref in &item.chunks {
             let chunk = metadata.chunks.get(&chunk_ref.hash).ok_or_else(|| {
                 EafError::Format(format!(
-                    "Chunk hash {} not found in metadata",
+                    "Chunk hash {:?} not found in metadata",
                     chunk_ref.hash
                 ))
             })?;
 
-            file_reader.seek(std::io::SeekFrom::Start(chunk.offset))?;
-            let mut compressed_data = vec![0u8; chunk.compressed_size as usize];
-            file_reader.read_exact(&mut compressed_data)?;
+            let block_index = chunk.block_index;
+            let need_load = match cache {
+                Some(c) => c.block_index != block_index,
+                None => true,
+            };
 
-            self.decompress_payload(&compressed_data[..], chunk.algorithm as i32, &mut writer)?;
+            if need_load {
+                let block = metadata.blocks.get(block_index as usize).ok_or_else(|| {
+                    EafError::Format(format!("Block index {} not found in metadata", block_index))
+                })?;
+
+                file_reader.seek(std::io::SeekFrom::Start(block.offset))?;
+                let mut compressed_data = vec![0u8; block.compressed_size as usize];
+                file_reader.read_exact(&mut compressed_data)?;
+
+                let start_decomp = std::time::Instant::now();
+                let decompressed_data = decompress_block(&compressed_data, block.algorithm)?;
+                let elapsed = start_decomp.elapsed().as_micros();
+                if let Ok(mut m) = self.metrics.lock() {
+                    m.decompression_latency_micro += elapsed;
+                }
+                *cache = Some(BlockCache {
+                    block_index,
+                    data: decompressed_data,
+                });
+            }
+
+            let cache_ref = cache.as_ref().unwrap();
+            let start = chunk.block_offset as usize;
+            let end = start + chunk.uncompressed_size as usize;
+            if end > cache_ref.data.len() {
+                return Err(EafError::Format(format!(
+                    "Chunk offset/size {}/{} exceeds decompressed block size {}",
+                    start, chunk.uncompressed_size, cache_ref.data.len()
+                )));
+            }
+
+            writer.write_all(&cache_ref.data[start..end])?;
 
             bytes_written += chunk_ref.uncompressed_size;
 
@@ -1350,6 +1574,49 @@ impl Archiver {
             set_file_times(path, a, m).map_err(EafError::Io)?;
         }
 
+        Ok(())
+    }
+
+    fn write_block_helper(
+        &self,
+        active_buffer: &mut Vec<u8>,
+        active_chunks: &mut Vec<([u8; 32], u32, u32)>,
+        new_blocks: &mut Vec<EafBlock>,
+        new_chunks: &mut HashMap<[u8; 32], EafChunk>,
+        active_hashes: &mut HashSet<[u8; 32]>,
+        file: &mut File,
+    ) -> EafResult<()> {
+        if active_buffer.is_empty() {
+            debug_assert!(active_chunks.is_empty(), "active_chunks must be empty if active_buffer is empty");
+            return Ok(());
+        }
+        let (compressed_data, algo) = compress_block(active_buffer, self.compression_level)?;
+        let offset = file.seek(std::io::SeekFrom::End(0))?;
+        file.write_all(&compressed_data)?;
+        let compressed_size = compressed_data.len() as u64;
+
+        let block_index = new_blocks.len() as u32;
+        new_blocks.push(EafBlock {
+            offset,
+            compressed_size,
+            uncompressed_size: active_buffer.len() as u64,
+            algorithm: algo,
+        });
+
+        for &(hash, offset, size) in active_chunks.iter() {
+            new_chunks.insert(
+                hash,
+                EafChunk {
+                    block_index,
+                    block_offset: offset,
+                    uncompressed_size: size,
+                },
+            );
+            active_hashes.remove(&hash);
+        }
+
+        active_buffer.clear();
+        active_chunks.clear();
         Ok(())
     }
 }

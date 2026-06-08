@@ -76,6 +76,7 @@ pub fn scan_path(root_path: &Path) -> EafResult<Vec<ScannedItem>> {
                 compressed_size: 0,
                 payload: None,
                 payload_algorithm: 0,
+                dictionary_id: None,
                 chunks: Vec::new(),
             },
             full_path,
