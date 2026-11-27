@@ -1,11 +1,158 @@
 use eaf_core::{
-    ArchiveItem, EafMetadata, ItemKind, archiver::Archiver, list_items, traversal::scan_path,
-    write_metadata_to_file,
+    ArchiveItem, EafChunk, EafMetadata, FOOTER_SIZE, ItemChunkRef, ItemKind, archiver::Archiver,
+    list_items, read_metadata_from_file, traversal::scan_path, write_metadata_to_file,
 };
-use filetime::{FileTime, set_file_times};
-use std::fs::{self, File};
+use std::fs::{self, File, FileTimes};
 use std::io::Write;
+use std::time::{Duration, UNIX_EPOCH};
 use tempfile::tempdir;
+
+#[test]
+fn rejects_mismatched_decompressed_size_and_writer_limit() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("invalid.eaf");
+    for algorithm in [0, 1] {
+        let payload = if algorithm == 0 {
+            zstd::bulk::compress(b"oversized", 1).unwrap()
+        } else {
+            lz4_flex::block::compress_prepend_size(b"oversized")
+        };
+        let mut metadata = EafMetadata::default();
+        metadata.items.push(ArchiveItem {
+            id: Some(1),
+            parent_id: 0,
+            kind: ItemKind::File,
+            name: "file".into(),
+            symlink_target: None,
+            created_at: None,
+            modified_at: None,
+            accessed_at: None,
+            size: 1,
+            compressed_size: payload.len() as i64,
+            content_hash: Some(*blake3::hash(b"o").as_bytes()),
+            payload: Some(payload),
+            payload_algorithm: algorithm,
+            chunks: Vec::new(),
+        });
+        let mut archive = File::create(&path).unwrap();
+        archive.write_all(&[0; 20]).unwrap();
+        write_metadata_to_file(&mut archive, &metadata).unwrap();
+        drop(archive);
+        let mut output = Vec::new();
+        assert!(
+            Archiver::new(&path)
+                .extract_single_to_writer(1, &mut output)
+                .is_err()
+        );
+        assert!(output.is_empty());
+        assert!(
+            Archiver::new(&path)
+                .with_max_extraction_size(Some(0))
+                .extract_single_to_writer(1, &mut output)
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn rejects_invalid_metadata_invariants() {
+    use std::io::Cursor;
+
+    let hash = "a".repeat(64);
+    let item = ArchiveItem {
+        id: Some(1),
+        parent_id: 0,
+        kind: ItemKind::File,
+        name: "file".into(),
+        symlink_target: None,
+        created_at: None,
+        modified_at: None,
+        accessed_at: None,
+        size: 3,
+        compressed_size: 3,
+        content_hash: Some(*blake3::hash(b"abc").as_bytes()),
+        payload: None,
+        payload_algorithm: 0,
+        chunks: vec![ItemChunkRef {
+            hash: hash.clone(),
+            file_pos: 0,
+            uncompressed_size: 3,
+        }],
+    };
+    let mut valid = EafMetadata::default();
+    valid.items.push(item);
+    valid.chunks.insert(
+        hash.clone(),
+        EafChunk {
+            offset: 20,
+            compressed_size: 3,
+            uncompressed_size: 3,
+            algorithm: 0,
+        },
+    );
+    let check = |metadata: &EafMetadata| {
+        let mut archive = Cursor::new(vec![0; 23]);
+        write_metadata_to_file(&mut archive, metadata).unwrap();
+        read_metadata_from_file(&mut archive).is_ok()
+    };
+    assert!(check(&valid));
+    let mut bad = valid.clone();
+    bad.items[0].parent_id = 1;
+    assert!(!check(&bad));
+    let mut bad = valid.clone();
+    bad.items.push(bad.items[0].clone());
+    assert!(!check(&bad));
+    let mut bad = valid.clone();
+    bad.items[0].chunks[0].file_pos = 1;
+    assert!(!check(&bad));
+    let mut bad = valid.clone();
+    bad.chunks.clear();
+    assert!(!check(&bad));
+    let mut bad = valid.clone();
+    bad.chunks.get_mut(&hash).unwrap().offset = u64::MAX;
+    assert!(!check(&bad));
+    let mut bad = valid.clone();
+    bad.chunks.get_mut(&hash).unwrap().algorithm = 2;
+    assert!(!check(&bad));
+    let mut bad = valid.clone();
+    bad.items[0].content_hash = None;
+    assert!(!check(&bad));
+}
+
+#[test]
+fn streaming_chunks_match_whole_file_fastcdc() {
+    let tmp = tempdir().unwrap();
+    let source = tmp.path().join("data.bin");
+    let mut state = 1u64;
+    let data: Vec<u8> = (0..9 * 1024 * 1024)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as u8
+        })
+        .collect();
+    fs::write(&source, &data).unwrap();
+    let archive = tmp.path().join("data.eaf");
+    Archiver::new(&archive)
+        .archive(&scan_path(&source).unwrap())
+        .unwrap();
+    let metadata = read_metadata_from_file(&mut File::open(&archive).unwrap()).unwrap();
+    let actual = &metadata.items[0].chunks;
+    let expected: Vec<_> = fastcdc::v2020::FastCDC::new(&data, 16384, 65536, 262144)
+        .map(|chunk| (chunk.offset as u64, chunk.length as u64))
+        .collect();
+    assert_eq!(
+        actual
+            .iter()
+            .map(|c| (c.file_pos, c.uncompressed_size))
+            .collect::<Vec<_>>(),
+        expected
+    );
+    let report = Archiver::new(&archive).verify().unwrap();
+    assert_eq!(report.files_verified, 1);
+    assert_eq!(report.total_uncompressed_bytes, data.len() as u64);
+}
 
 #[test]
 fn test_pack_unpack_lifecycle() {
@@ -85,11 +232,13 @@ fn test_metadata_preservation() {
     fs::create_dir(&source_dir).unwrap();
 
     let file_path = source_dir.join("timed.txt");
-    File::create(&file_path).unwrap();
-
-    let mtime = FileTime::from_unix_time(1577836800, 0);
-    let atime = FileTime::from_unix_time(1577836800, 0);
-    set_file_times(&file_path, atime, mtime).unwrap();
+    let file = File::create(&file_path).unwrap();
+    let target_time = UNIX_EPOCH + Duration::from_secs(1577836800);
+    let times = FileTimes::new()
+        .set_accessed(target_time)
+        .set_modified(target_time);
+    file.set_times(times).unwrap();
+    drop(file);
 
     let archive_path = tmp_dir.path().join("test_meta.eaf");
     let items = scan_path(&source_dir).unwrap();
@@ -106,9 +255,14 @@ fn test_metadata_preservation() {
 
     let extracted_file = extract_dir.join("source").join("timed.txt");
     let meta = fs::metadata(extracted_file).unwrap();
-    let ext_mtime = FileTime::from_last_modification_time(&meta);
+    let ext_mtime = meta
+        .modified()
+        .unwrap()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
 
-    assert_eq!(ext_mtime.unix_seconds(), 1577836800);
+    assert_eq!(ext_mtime, 1577836800);
 }
 
 #[test]
@@ -173,7 +327,7 @@ fn test_content_deduplication() {
     drop(archiver);
 
     let mut f = File::open(&archive_path).unwrap();
-    let metadata = eaf_core::read_metadata_from_file(&mut f).unwrap();
+    let metadata = read_metadata_from_file(&mut f).unwrap();
 
     let file1_item = metadata
         .items
@@ -183,7 +337,6 @@ fn test_content_deduplication() {
     let file1_chunks = file1_item.chunks.len();
 
     let total_chunks = metadata.chunks.len();
-    // deduplication is successful if total unique chunks equal file1 chunks + 1 (for file3)
     assert_eq!(total_chunks, file1_chunks + 1);
 
     drop(f);
@@ -227,9 +380,8 @@ fn test_inlined_payloads() {
     drop(archiver);
 
     let mut f = File::open(&archive_path).unwrap();
-    let metadata = eaf_core::read_metadata_from_file(&mut f).unwrap();
+    let metadata = read_metadata_from_file(&mut f).unwrap();
 
-    // Verify small file has payload and no chunks
     let small_item = metadata
         .items
         .iter()
@@ -239,7 +391,6 @@ fn test_inlined_payloads() {
     assert_eq!(small_item.size, 1024);
     assert_eq!(small_item.chunks.len(), 0);
 
-    // Verify large file has no payload and has chunks
     let large_item = metadata
         .items
         .iter()
@@ -247,11 +398,10 @@ fn test_inlined_payloads() {
         .unwrap();
     assert!(large_item.payload.is_none());
     assert_eq!(large_item.size, 100_000);
-    assert!(large_item.chunks.len() > 0);
+    assert!(!large_item.chunks.is_empty());
 
     drop(f);
 
-    // Verify both files extract correctly
     let extract_dir = tmp_dir.path().join("extracted");
     fs::create_dir(&extract_dir).unwrap();
 
@@ -296,9 +446,8 @@ fn test_lz4_fast_compression() {
     drop(archiver);
 
     let mut f = File::open(&archive_path).unwrap();
-    let metadata = eaf_core::read_metadata_from_file(&mut f).unwrap();
+    let metadata = read_metadata_from_file(&mut f).unwrap();
 
-    // Verify metadata shows PayloadAlgorithm = 1 for inlined, and Algorithm = 1 for chunks
     let inline_item = metadata
         .items
         .iter()
@@ -360,7 +509,8 @@ fn test_security_path_traversal_blocked() {
         modified_at: Some(1577836800),
         accessed_at: Some(1577836800),
         size: 4,
-        compressed_size: 4,
+        compressed_size: lz4_flex::block::compress_prepend_size(b"evil").len() as i64,
+        content_hash: Some(*blake3::hash(b"evil").as_bytes()),
         payload: Some(lz4_flex::block::compress_prepend_size(b"evil")),
         payload_algorithm: 1, // LZ4
         chunks: Vec::new(),
@@ -375,12 +525,14 @@ fn test_security_path_traversal_blocked() {
     let archiver = Archiver::new(&archive_path);
     let res = archiver.extract_all(&extract_dir);
 
-    // Verify it failed
     assert!(res.is_err());
     let err_str = format!("{:?}", res.unwrap_err());
-    assert!(err_str.contains("Path traversal") || err_str.contains("escaped root"));
+    assert!(
+        err_str.contains("Path traversal")
+            || err_str.contains("UnsafePath")
+            || err_str.contains("escaped root")
+    );
 
-    // Verify no file was written outside the extraction directory
     let outside_file = tmp_dir.path().join("traversal_exploit_written.txt");
     assert!(!outside_file.exists());
 }
@@ -405,6 +557,7 @@ fn test_security_symlink_traversal_blocked() {
         accessed_at: Some(1577836800),
         size: 0,
         compressed_size: 0,
+        content_hash: None,
         payload: None,
         payload_algorithm: 0,
         chunks: Vec::new(),
@@ -419,12 +572,12 @@ fn test_security_symlink_traversal_blocked() {
     let archiver = Archiver::new(&archive_path);
     let res = archiver.extract_all(&extract_dir);
 
-    // Verify it failed or blocked the traversal symlink target
     assert!(res.is_err());
     let err_str = format!("{:?}", res.unwrap_err());
     assert!(
         err_str.contains("Path traversal")
             || err_str.contains("escaped root")
+            || err_str.contains("UnsafePath")
             || err_str.contains("blocked")
     );
 }
@@ -442,7 +595,7 @@ fn test_header_validation() {
     drop(f);
 
     let mut f = File::open(&archive_path).unwrap();
-    let read_meta = eaf_core::read_metadata_from_file(&mut f).unwrap();
+    let read_meta = read_metadata_from_file(&mut f).unwrap();
     assert_eq!(read_meta.items.len(), 0);
 }
 
@@ -452,14 +605,78 @@ fn test_invalid_magic_validation() {
     let archive_path = tmp_dir.path().join("invalid_magic.eaf");
 
     let mut f = File::create(&archive_path).unwrap();
-    f.write_all(b"NOT_EAF_magic_header_20_bytes").unwrap();
+    f.write_all(&[0u8; 200]).unwrap();
     drop(f);
 
     let mut f = File::open(&archive_path).unwrap();
-    let res = eaf_core::read_metadata_from_file(&mut f);
+    let res = read_metadata_from_file(&mut f);
     assert!(res.is_err());
     let err_str = format!("{:?}", res.unwrap_err());
     assert!(err_str.contains("Invalid EAF magic"));
+}
+
+#[test]
+fn legacy_headers_are_rejected() {
+    let tmp = tempdir().unwrap();
+    for magic in [b"Pack", b"EAF\x02"] {
+        let path = tmp.path().join("legacy.eaf");
+        let mut bytes = [0u8; 200];
+        bytes[..4].copy_from_slice(magic);
+        fs::write(&path, bytes).unwrap();
+        assert!(list_items(&path).is_err());
+        let archiver = Archiver::new(&path);
+        assert!(archiver.extract_all(&tmp.path().join("all")).is_err());
+        assert!(
+            archiver
+                .extract_single(1, &tmp.path().join("single"))
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn metadata_footer_rejects_corruption_and_invalid_bounds() {
+    use std::io::Cursor;
+    let mut archive = Cursor::new(vec![0; 20]);
+    write_metadata_to_file(&mut archive, &EafMetadata::default()).unwrap();
+    let bytes = archive.into_inner();
+    let footer = bytes.len() - FOOTER_SIZE as usize;
+
+    // Corrupting any byte in the 160-byte footer must fail validation.
+    for offset in [
+        footer,
+        footer + 8,
+        footer + 12,
+        footer + 16,
+        footer + 24,
+        footer + 32,
+        footer + 40,
+        footer + 48,
+        footer + 56,
+        footer + 64,
+        footer + 96,
+        footer + 128,
+    ] {
+        let mut corrupt = bytes.clone();
+        corrupt[offset] ^= 0x01;
+        assert!(read_metadata_from_file(&mut Cursor::new(corrupt)).is_err());
+    }
+    // Truncated archive must fail.
+    assert!(read_metadata_from_file(&mut Cursor::new(&bytes[..bytes.len() - 1])).is_err());
+
+    // Inserting trailing bytes into items section even with recomputed digests must fail.
+    let mut trailing = bytes.clone();
+    trailing.insert(footer, 0);
+    let new_footer = footer + 1;
+    let items_len = 1u64;
+    let chunks_offset = 20u64 + items_len;
+    trailing[new_footer + 24..new_footer + 32].copy_from_slice(&items_len.to_le_bytes());
+    trailing[new_footer + 40..new_footer + 48].copy_from_slice(&chunks_offset.to_le_bytes());
+    let items_digest = blake3::hash(&trailing[20..21]);
+    trailing[new_footer + 64..new_footer + 96].copy_from_slice(items_digest.as_bytes());
+    let footer_digest = blake3::hash(&trailing[new_footer..new_footer + 128]);
+    trailing[new_footer + 128..new_footer + 160].copy_from_slice(footer_digest.as_bytes());
+    assert!(read_metadata_from_file(&mut Cursor::new(trailing)).is_err());
 }
 
 #[test]
@@ -470,7 +687,7 @@ fn test_zip_bomb_extraction_limit() {
 
     let file_path = source_dir.join("bomb.txt");
     let mut file = File::create(&file_path).unwrap();
-    writeln!(file, "This is some data to test limits").unwrap(); // length is 32 bytes
+    writeln!(file, "This is some data to test limits").unwrap();
 
     let archive_path = tmp_dir.path().join("bomb_test.eaf");
     let items = scan_path(&source_dir).unwrap();
@@ -482,14 +699,13 @@ fn test_zip_bomb_extraction_limit() {
     let extract_dir = tmp_dir.path().join("extracted");
     fs::create_dir(&extract_dir).unwrap();
 
-    let archiver = Archiver::new(&archive_path).with_max_extraction_size(Some(10)); // Limit to 10 bytes!
+    let archiver = Archiver::new(&archive_path).with_max_extraction_size(Some(10));
     let res = archiver.extract_all(&extract_dir);
 
     assert!(res.is_err());
     let err_str = format!("{:?}", res.unwrap_err());
     assert!(err_str.contains("Extraction size limit exceeded"));
 
-    // Verify it also applies to extract_single
     let items = list_items(&archive_path).unwrap();
     let file_item = items.into_iter().find(|i| i.name == "bomb.txt").unwrap();
 
@@ -498,148 +714,12 @@ fn test_zip_bomb_extraction_limit() {
     assert!(res_single.is_err());
     let err_str_single = format!("{:?}", res_single.unwrap_err());
     assert!(err_str_single.contains("Extraction size limit exceeded"));
-}
 
-#[test]
-fn test_legacy_fpc_pack_extraction() {
-    let tmp_dir = tempdir().unwrap();
-    let archive_path = tmp_dir.path().join("legacy_fpc.pack");
-
-    // Create a FPC Pack format SQLite database
-    {
-        let conn = rusqlite::Connection::open(&archive_path).unwrap();
-
-        // Create tables
-        conn.execute(
-            "CREATE TABLE Item(ID INTEGER PRIMARY KEY, Parent INTEGER, Kind INTEGER, Name TEXT)",
-            [],
-        )
-        .unwrap();
-        conn.execute(
-            "CREATE TABLE Content(ID INTEGER PRIMARY KEY, Value BLOB)",
-            [],
-        )
-        .unwrap();
-        conn.execute(
-            "CREATE TABLE ItemContent(ID INTEGER PRIMARY KEY, Item INTEGER, ItemPosition INTEGER, Content INTEGER, ContentPosition INTEGER, Size INTEGER)",
-            [],
-        ).unwrap();
-
-        // Insert items
-        // Folder: root/subdir (ID = 1)
-        conn.execute(
-            "INSERT INTO Item (Parent, Kind, Name) VALUES (0, 1, 'subdir')",
-            [],
-        )
-        .unwrap();
-
-        // File 1: root/hello.txt (ID = 2) (uncompressed raw chunk)
-        conn.execute(
-            "INSERT INTO Item (Parent, Kind, Name) VALUES (0, 0, 'hello.txt')",
-            [],
-        )
-        .unwrap();
-
-        // File 2: root/subdir/nested.txt (ID = 3) (Zstd compressed chunk)
-        conn.execute(
-            "INSERT INTO Item (Parent, Kind, Name) VALUES (1, 0, 'nested.txt')",
-            [],
-        )
-        .unwrap();
-
-        // Insert raw content for hello.txt: "Hello Legacy FPC Pack"
-        let hello_data = b"Hello Legacy FPC Pack";
-        conn.execute(
-            "INSERT INTO Content (ID, Value) VALUES (1, ?1)",
-            rusqlite::params![hello_data.to_vec()],
-        )
-        .unwrap();
-
-        conn.execute(
-            "INSERT INTO ItemContent (Item, ItemPosition, Content, ContentPosition, Size) VALUES (2, 0, 1, 0, ?1)",
-            rusqlite::params![hello_data.len() as i32],
-        ).unwrap();
-
-        // Insert Zstd compressed content for nested.txt: "Nested legacy compressed content"
-        let nested_raw_data = b"Nested legacy compressed content";
-        let nested_compressed = zstd::bulk::compress(nested_raw_data, 3).unwrap();
-
-        conn.execute(
-            "INSERT INTO Content (ID, Value) VALUES (2, ?1)",
-            rusqlite::params![nested_compressed],
-        )
-        .unwrap();
-
-        conn.execute(
-            "INSERT INTO ItemContent (Item, ItemPosition, Content, ContentPosition, Size) VALUES (3, 0, 2, 0, ?1)",
-            rusqlite::params![nested_raw_data.len() as i32],
-        ).unwrap();
-    }
-
-    // Overwrite the first 16 bytes with standard FPC Pack magic header
-    {
-        use std::io::{Seek, Write};
-        let mut file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&archive_path)
-            .unwrap();
-
-        let mut header = [0u8; 16];
-        header[0..4].copy_from_slice(b"Pack");
-        header[4] = 0x00;
-        header[5] = 0x20; // 8192 in little-endian
-        // Remaining 10 bytes are zeros
-
-        file.seek(std::io::SeekFrom::Start(0)).unwrap();
-        file.write_all(&header).unwrap();
-    }
-
-    // Test list_items
-    let items = list_items(&archive_path).unwrap();
-    assert_eq!(items.len(), 3);
-
-    let folder_item = items.iter().find(|i| i.name == "subdir").unwrap();
-    assert_eq!(folder_item.kind, ItemKind::Folder);
-    assert_eq!(folder_item.parent_id, 0);
-
-    let hello_item = items.iter().find(|i| i.name == "hello.txt").unwrap();
-    assert_eq!(hello_item.kind, ItemKind::File);
-    assert_eq!(hello_item.size, 21);
-
-    let nested_item = items.iter().find(|i| i.name == "nested.txt").unwrap();
-    assert_eq!(nested_item.kind, ItemKind::File);
-    assert_eq!(nested_item.size, 32);
-
-    // Test extract_all
-    let extract_dir = tmp_dir.path().join("extracted_all");
-    let archiver = Archiver::new(&archive_path);
-    archiver.extract_all(&extract_dir).unwrap();
-
-    let extracted_hello = extract_dir.join("hello.txt");
-    let extracted_nested = extract_dir.join("subdir").join("nested.txt");
-
-    assert!(extracted_hello.exists());
-    assert!(extracted_nested.exists());
-    assert_eq!(
-        fs::read_to_string(extracted_hello).unwrap(),
-        "Hello Legacy FPC Pack"
-    );
-    assert_eq!(
-        fs::read_to_string(extracted_nested).unwrap(),
-        "Nested legacy compressed content"
-    );
-
-    // Test extract_single
-    let extract_dir_single = tmp_dir.path().join("extracted_single");
-    archiver
-        .extract_single(nested_item.id.unwrap(), &extract_dir_single)
-        .unwrap();
-
-    let extracted_single_nested = extract_dir_single.join("nested.txt");
-    assert!(extracted_single_nested.exists());
-    assert_eq!(
-        fs::read_to_string(extracted_single_nested).unwrap(),
-        "Nested legacy compressed content"
-    );
+    // Verify extract_single_to_writer ALSO enforces max_extraction_size!
+    let mut sink = Vec::new();
+    let res_writer = Archiver::new(&archive_path)
+        .with_max_extraction_size(Some(10))
+        .extract_single_to_writer(file_item.id.unwrap(), &mut sink);
+    assert!(res_writer.is_err());
+    assert!(sink.is_empty());
 }

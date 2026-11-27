@@ -1,0 +1,15 @@
+[package]
+name = "eaf-migrate"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+eaf-core = { path = "../.." }
+blake3 = "1.8.5"
+lz4_flex = "0.11.3"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0"
+zstd = "0.13.3"
+
+[dev-dependencies]
+tempfile = "3.27.0"
