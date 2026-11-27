@@ -224,7 +224,7 @@ fn run(cli: Cli) -> EafResult<()> {
             result
         }
         Command::Migrate { input, output } => {
-            let count = eaf_migrate::migrate_legacy_archive(&input, &output)?;
+            let count = eaf_migrate::migrate_archive(&input, &output)?;
             println!("migrated {count} items");
             Ok(())
         }

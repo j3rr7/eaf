@@ -9,6 +9,9 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
+mod pack;
+pub use pack::{PACK_MAGIC, is_pack_archive, migrate_pack_archive, unpack_pack_archive};
+
 const LEGACY_MAGIC: &[u8; 4] = b"EAF\x02";
 const MAX_LEGACY_METADATA_SIZE: u64 = 100 * 1024 * 1024;
 
@@ -331,17 +334,49 @@ pub fn migrate_legacy_archive(input: &Path, output: &Path) -> EafResult<usize> {
     Ok(count)
 }
 
+/// Converts either a legacy `EAF\x02` archive or a `.pack` archive (auto-detected by magic)
+/// into a next-generation `EAF\x03` archive.
+pub fn migrate_archive(input: &Path, output: &Path) -> EafResult<usize> {
+    if is_pack_archive(input) {
+        migrate_pack_archive(input, output)
+    } else {
+        migrate_legacy_archive(input, output)
+    }
+}
+
 #[cfg(not(test))]
 fn main() {
     use std::path::PathBuf;
     let args: Vec<String> = std::env::args().collect();
-    if args.len() != 3 {
-        eprintln!("Usage: eaf-migrate <legacy-v2.eaf> <nextgen-v3.eaf>");
+    let usage = || {
+        eprintln!("Usage:");
+        eprintln!("  eaf-migrate <legacy-v2.eaf | input.pack> <nextgen-v3.eaf>");
+        eprintln!("  eaf-migrate unpack <input.pack> <output-dir>");
         std::process::exit(2);
+    };
+    if args.len() == 4 && args[1] == "unpack" {
+        let input = PathBuf::from(&args[2]);
+        let out_dir = PathBuf::from(&args[3]);
+        match unpack_pack_archive(&input, &out_dir) {
+            Ok(count) => println!(
+                "Unpacked {} items from '{}' into '{}'",
+                count,
+                input.display(),
+                out_dir.display()
+            ),
+            Err(e) => {
+                eprintln!("Unpack failed: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if args.len() != 3 {
+        usage();
     }
     let input = PathBuf::from(&args[1]);
     let output = PathBuf::from(&args[2]);
-    match migrate_legacy_archive(&input, &output) {
+    match migrate_archive(&input, &output) {
         Ok(count) => {
             println!(
                 "Migrated {} items from '{}' to '{}'",
