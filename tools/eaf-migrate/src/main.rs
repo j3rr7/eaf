@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 const LEGACY_MAGIC: &[u8; 4] = b"EAF\x02";
 const MAX_LEGACY_METADATA_SIZE: u64 = 100 * 1024 * 1024;
@@ -301,6 +301,7 @@ pub fn migrate_legacy_archive(input: &Path, output: &Path) -> EafResult<usize> {
                 new_refs.push(ItemChunkRef {
                     hash: chunk_ref.hash.clone(),
                     file_pos: chunk_ref.file_pos,
+                    block_offset: 0,
                     uncompressed_size: chunk_ref.uncompressed_size,
                 });
             }
@@ -330,7 +331,9 @@ pub fn migrate_legacy_archive(input: &Path, output: &Path) -> EafResult<usize> {
     Ok(count)
 }
 
+#[cfg(not(test))]
 fn main() {
+    use std::path::PathBuf;
     let args: Vec<String> = std::env::args().collect();
     if args.len() != 3 {
         eprintln!("Usage: eaf-migrate <legacy-v2.eaf> <nextgen-v3.eaf>");

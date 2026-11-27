@@ -1,9 +1,9 @@
 use eaf_core::{
-    ArchiveIndex, ArchiveItem, CancellationToken, CompressionLevel, EafError, EafMetadata,
-    ItemKind, MetadataLimits, ProgressDecision, ProgressPhase, SymlinkPolicy, archiver::Archiver,
-    decode_item_record, is_windows_reserved_name, parse_hex_hash, read_metadata_from_file,
-    read_metadata_with_limits, traversal::scan_path, validate_entry_name, validate_symlink_target,
-    write_metadata_to_file,
+    ArchiveIndex, ArchiveItem, CancellationToken, ChunkingProfile, CompressionLevel, EafError,
+    EafMetadata, ItemKind, MetadataLimits, ProgressDecision, ProgressPhase, SymlinkPolicy,
+    archiver::Archiver, decode_item_record, is_windows_reserved_name, parse_hex_hash,
+    read_metadata_from_file, read_metadata_with_limits, traversal::scan_path, validate_entry_name,
+    validate_symlink_target, write_metadata_to_file,
 };
 use std::fs::{self, File, FileTimes};
 use std::io::{Cursor, Seek, SeekFrom, Write};
@@ -549,7 +549,7 @@ fn cancellation_token_and_progress_control_abort_cleanly() {
     let src = tmp.path().join("src");
     fs::create_dir(&src).unwrap();
     for i in 0..8 {
-        fs::write(src.join(format!("f{i}.bin")), vec![i as u8; 40_000]).unwrap();
+        fs::write(src.join(format!("f{i}.bin")), vec![i as u8; 80_000]).unwrap();
     }
 
     let archive = tmp.path().join("cancelled.eaf");
@@ -610,6 +610,7 @@ fn seekable_chunk_index_binary_search_finds_all_chunks() {
 
     let archive = tmp.path().join("seek.eaf");
     Archiver::new(&archive)
+        .with_profile(ChunkingProfile::Dedup)
         .archive(&scan_path(&src).unwrap())
         .unwrap();
 

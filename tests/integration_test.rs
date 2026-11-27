@@ -1,6 +1,7 @@
 use eaf_core::{
-    ArchiveItem, EafChunk, EafMetadata, FOOTER_SIZE, ItemChunkRef, ItemKind, archiver::Archiver,
-    list_items, read_metadata_from_file, traversal::scan_path, write_metadata_to_file,
+    ALGO_LZ4, ALGO_RAW, ArchiveItem, ChunkingProfile, CompressionLevel, EafChunk, EafMetadata,
+    FOOTER_SIZE, ItemChunkRef, ItemKind, archiver::Archiver, list_items, read_metadata_from_file,
+    traversal::scan_path, write_metadata_to_file,
 };
 use std::fs::{self, File, FileTimes};
 use std::io::Write;
@@ -76,6 +77,7 @@ fn rejects_invalid_metadata_invariants() {
         chunks: vec![ItemChunkRef {
             hash: hash.clone(),
             file_pos: 0,
+            block_offset: 0,
             uncompressed_size: 3,
         }],
     };
@@ -92,8 +94,9 @@ fn rejects_invalid_metadata_invariants() {
     );
     let check = |metadata: &EafMetadata| {
         let mut archive = Cursor::new(vec![0; 23]);
-        write_metadata_to_file(&mut archive, metadata).unwrap();
-        read_metadata_from_file(&mut archive).is_ok()
+        write_metadata_to_file(&mut archive, metadata)
+            .and_then(|_| read_metadata_from_file(&mut archive))
+            .is_ok()
     };
     assert!(check(&valid));
     let mut bad = valid.clone();
@@ -103,7 +106,7 @@ fn rejects_invalid_metadata_invariants() {
     bad.items.push(bad.items[0].clone());
     assert!(!check(&bad));
     let mut bad = valid.clone();
-    bad.items[0].chunks[0].file_pos = 1;
+    bad.items[0].chunks[0].block_offset = 1;
     assert!(!check(&bad));
     let mut bad = valid.clone();
     bad.chunks.clear();
@@ -112,7 +115,7 @@ fn rejects_invalid_metadata_invariants() {
     bad.chunks.get_mut(&hash).unwrap().offset = u64::MAX;
     assert!(!check(&bad));
     let mut bad = valid.clone();
-    bad.chunks.get_mut(&hash).unwrap().algorithm = 2;
+    bad.chunks.get_mut(&hash).unwrap().algorithm = 3;
     assert!(!check(&bad));
     let mut bad = valid.clone();
     bad.items[0].content_hash = None;
@@ -133,25 +136,132 @@ fn streaming_chunks_match_whole_file_fastcdc() {
         })
         .collect();
     fs::write(&source, &data).unwrap();
-    let archive = tmp.path().join("data.eaf");
-    Archiver::new(&archive)
-        .archive(&scan_path(&source).unwrap())
+    let scanned = scan_path(&source).unwrap();
+
+    // Verify both Dedup (16K/64K/256K) and Balanced (256K/1M/4M) match whole-file FastCDC!
+    for (profile, min, avg, max) in [
+        (ChunkingProfile::Dedup, 16384u32, 65536u32, 262144u32),
+        (
+            ChunkingProfile::Balanced,
+            256 * 1024,
+            1024 * 1024,
+            4 * 1024 * 1024,
+        ),
+    ] {
+        let archive = tmp.path().join(format!("data_{avg}.eaf"));
+        Archiver::new(&archive)
+            .with_profile(profile)
+            .archive(&scanned)
+            .unwrap();
+        let metadata = read_metadata_from_file(&mut File::open(&archive).unwrap()).unwrap();
+        let actual = &metadata.items[0].chunks;
+        let expected: Vec<_> = fastcdc::v2020::FastCDC::new(&data, min, avg, max)
+            .map(|chunk| (chunk.offset as u64, chunk.length as u64))
+            .collect();
+        assert_eq!(
+            actual
+                .iter()
+                .map(|c| (c.file_pos, c.uncompressed_size))
+                .collect::<Vec<_>>(),
+            expected
+        );
+        // Random incompressible data must trigger Raw/Stored bypass (ALGO_RAW)
+        assert!(metadata.chunks.values().all(|c| c.algorithm == ALGO_RAW));
+        let report = Archiver::new(&archive).verify().unwrap();
+        assert_eq!(report.files_verified, 1);
+        assert_eq!(report.total_uncompressed_bytes, data.len() as u64);
+    }
+}
+
+#[test]
+fn test_solid_small_file_packing_and_manual_overrides() {
+    let tmp_dir = tempdir().unwrap();
+    let source_dir = tmp_dir.path().join("source");
+    fs::create_dir(&source_dir).unwrap();
+
+    // 20 small compressible files <= 64 KiB should pack into a SINGLE shared solid block
+    for i in 0..20 {
+        let body = format!("Shared compressible template line {i:02}\n").repeat(40);
+        fs::write(source_dir.join(format!("small_{i:02}.txt")), body).unwrap();
+    }
+
+    let archive_path = tmp_dir.path().join("solid.eaf");
+    let items = scan_path(&source_dir).unwrap();
+
+    // Default Balanced profile packs small files into 1 shared solid block
+    Archiver::new(&archive_path)
+        .with_compression(CompressionLevel::Hard)
+        .with_durable(true)
+        .archive(&items)
         .unwrap();
-    let metadata = read_metadata_from_file(&mut File::open(&archive).unwrap()).unwrap();
-    let actual = &metadata.items[0].chunks;
-    let expected: Vec<_> = fastcdc::v2020::FastCDC::new(&data, 16384, 65536, 262144)
-        .map(|chunk| (chunk.offset as u64, chunk.length as u64))
-        .collect();
+
+    let mut f = File::open(&archive_path).unwrap();
+    let meta = read_metadata_from_file(&mut f).unwrap();
+    drop(f);
     assert_eq!(
-        actual
-            .iter()
-            .map(|c| (c.file_pos, c.uncompressed_size))
-            .collect::<Vec<_>>(),
-        expected
+        meta.chunks.len(),
+        1,
+        "All 20 small files should share a single solid block"
     );
-    let report = Archiver::new(&archive).verify().unwrap();
-    assert_eq!(report.files_verified, 1);
-    assert_eq!(report.total_uncompressed_bytes, data.len() as u64);
+
+    // Verify full integrity and extraction (both extract_all and extract_single)
+    let report = Archiver::new(&archive_path).verify().unwrap();
+    assert_eq!(report.files_verified, 20);
+    assert_eq!(report.unique_chunks_verified, 1);
+
+    let extract_dir = tmp_dir.path().join("extracted");
+    Archiver::new(&archive_path)
+        .extract_all(&extract_dir)
+        .unwrap();
+    for i in 0..20 {
+        let expected = format!("Shared compressible template line {i:02}\n").repeat(40);
+        assert_eq!(
+            fs::read_to_string(extract_dir.join("source").join(format!("small_{i:02}.txt")))
+                .unwrap(),
+            expected
+        );
+    }
+
+    // Single-file extraction out of a shared solid block
+    let target_item = meta
+        .items
+        .iter()
+        .find(|i| i.name == "small_13.txt")
+        .unwrap();
+    let mut single_bytes = Vec::new();
+    Archiver::new(&archive_path)
+        .extract_single_to_writer(target_item.id.unwrap(), &mut single_bytes)
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(single_bytes).unwrap(),
+        "Shared compressible template line 13\n".repeat(40)
+    );
+
+    // Deleting one small file and running update() cleanly repacks the solid block (no dead data)
+    fs::remove_file(source_dir.join("small_05.txt")).unwrap();
+    Archiver::new(&archive_path)
+        .update(&scan_path(&source_dir).unwrap())
+        .unwrap();
+    let updated_report = Archiver::new(&archive_path).verify().unwrap();
+    assert_eq!(updated_report.files_verified, 19);
+    assert_eq!(updated_report.unique_chunks_verified, 1);
+
+    // Manual overrides: custom chunk sizes + custom Zstd level + invalid config rejection
+    let custom_archive = tmp_dir.path().join("custom.eaf");
+    Archiver::new(&custom_archive)
+        .with_profile(ChunkingProfile::Archive)
+        .with_chunk_sizes(32 * 1024, 128 * 1024, 512 * 1024)
+        .with_small_file_threshold(8 * 1024)
+        .with_solid_block_size(256 * 1024)
+        .with_zstd_level(6)
+        .archive(&scan_path(&source_dir).unwrap())
+        .unwrap();
+    assert!(Archiver::new(&custom_archive).verify().is_ok());
+
+    let bad_override = Archiver::new(&tmp_dir.path().join("bad.eaf"))
+        .with_chunk_sizes(128 * 1024, 64 * 1024, 256 * 1024)
+        .archive(&items);
+    assert!(bad_override.is_err());
 }
 
 #[test]
@@ -183,7 +293,6 @@ fn test_pack_unpack_lifecycle() {
     let archiver = Archiver::new(&archive_path);
     archiver.extract_all(&extract_dir).unwrap();
 
-    // Verify
     let extracted_file1 = extract_dir.join("source").join("hello.txt");
     let extracted_file2 = extract_dir.join("source").join("subdir").join("nested.txt");
 
@@ -307,7 +416,7 @@ fn test_content_deduplication() {
     let source_dir = tmp_dir.path().join("source");
     fs::create_dir(&source_dir).unwrap();
 
-    let data = "A".repeat(100_000);
+    let data = "A".repeat(200_000);
 
     let file1_path = source_dir.join("file1.txt");
     fs::write(&file1_path, &data).unwrap();
@@ -316,7 +425,7 @@ fn test_content_deduplication() {
     fs::write(&file2_path, &data).unwrap();
 
     let file3_path = source_dir.join("file3.txt");
-    let file3_data = "B".repeat(5000);
+    let file3_data = "B".repeat(80_000);
     fs::write(&file3_path, &file3_data).unwrap();
 
     let archive_path = tmp_dir.path().join("dedup_test.eaf");
@@ -375,7 +484,8 @@ fn test_inlined_payloads() {
     let archive_path = tmp_dir.path().join("inlined_test.eaf");
     let items = scan_path(&source_dir).unwrap();
 
-    let mut archiver = Archiver::new(&archive_path);
+    // Inline payloads are active under ChunkingProfile::Dedup (or explicit inline override)
+    let mut archiver = Archiver::new(&archive_path).with_profile(ChunkingProfile::Dedup);
     archiver.archive(&items).unwrap();
     drop(archiver);
 
@@ -417,31 +527,26 @@ fn test_inlined_payloads() {
 
 #[test]
 fn test_lz4_fast_compression() {
-    use eaf_core::CompressionLevel;
-
     let tmp_dir = tempdir().unwrap();
     let source_dir = tmp_dir.path().join("source");
     fs::create_dir(&source_dir).unwrap();
 
     let file1_path = source_dir.join("hello_fast.txt");
-    let mut file1 = File::create(&file1_path).unwrap();
-    writeln!(
-        file1,
-        "LZ4 Fast Compression is extremely quick and reliable"
-    )
-    .unwrap();
+    let small_body = "LZ4 Fast Compression is extremely quick and reliable\n".repeat(10);
+    fs::write(&file1_path, &small_body).unwrap();
 
     let subdir = source_dir.join("subdir");
     fs::create_dir(&subdir).unwrap();
     let file2_path = subdir.join("large_fast.txt");
-    let mut file2 = File::create(&file2_path).unwrap();
-    let large_data = "FAST-LZ4-".repeat(2000);
-    writeln!(file2, "{}", large_data).unwrap();
+    let large_data = "FAST-LZ4-".repeat(10_000);
+    fs::write(&file2_path, &large_data).unwrap();
 
     let archive_path = tmp_dir.path().join("test_fast.eaf");
     let items = scan_path(&source_dir).unwrap();
 
-    let mut archiver = Archiver::new(&archive_path).with_compression(CompressionLevel::Fast);
+    let mut archiver = Archiver::new(&archive_path)
+        .with_profile(ChunkingProfile::Dedup)
+        .with_compression(CompressionLevel::Fast);
     archiver.archive(&items).unwrap();
     drop(archiver);
 
@@ -453,7 +558,7 @@ fn test_lz4_fast_compression() {
         .iter()
         .find(|i| i.name == "hello_fast.txt")
         .unwrap();
-    assert_eq!(inline_item.payload_algorithm, 1); // 1 = LZ4
+    assert_eq!(inline_item.payload_algorithm, ALGO_LZ4);
 
     let chunk_item = metadata
         .items
@@ -462,7 +567,7 @@ fn test_lz4_fast_compression() {
         .unwrap();
     let first_chunk_ref = &chunk_item.chunks[0];
     let chunk = metadata.chunks.get(&first_chunk_ref.hash).unwrap();
-    assert_eq!(chunk.algorithm, 1); // 1 = LZ4
+    assert_eq!(chunk.algorithm, ALGO_LZ4);
 
     drop(f);
 
@@ -478,16 +583,8 @@ fn test_lz4_fast_compression() {
         .join("subdir")
         .join("large_fast.txt");
 
-    assert!(ext_file1.exists());
-    assert!(ext_file2.exists());
-    assert_eq!(
-        fs::read_to_string(ext_file1).unwrap(),
-        "LZ4 Fast Compression is extremely quick and reliable\n"
-    );
-    assert_eq!(
-        fs::read_to_string(ext_file2).unwrap(),
-        format!("{}\n", large_data)
-    );
+    assert_eq!(fs::read_to_string(ext_file1).unwrap(), small_body);
+    assert_eq!(fs::read_to_string(ext_file2).unwrap(), large_data);
 }
 
 #[test]
@@ -512,7 +609,7 @@ fn test_security_path_traversal_blocked() {
         compressed_size: lz4_flex::block::compress_prepend_size(b"evil").len() as i64,
         content_hash: Some(*blake3::hash(b"evil").as_bytes()),
         payload: Some(lz4_flex::block::compress_prepend_size(b"evil")),
-        payload_algorithm: 1, // LZ4
+        payload_algorithm: 1,
         chunks: Vec::new(),
     });
 
@@ -642,7 +739,6 @@ fn metadata_footer_rejects_corruption_and_invalid_bounds() {
     let bytes = archive.into_inner();
     let footer = bytes.len() - FOOTER_SIZE as usize;
 
-    // Corrupting any byte in the 160-byte footer must fail validation.
     for offset in [
         footer,
         footer + 8,
@@ -661,18 +757,17 @@ fn metadata_footer_rejects_corruption_and_invalid_bounds() {
         corrupt[offset] ^= 0x01;
         assert!(read_metadata_from_file(&mut Cursor::new(corrupt)).is_err());
     }
-    // Truncated archive must fail.
     assert!(read_metadata_from_file(&mut Cursor::new(&bytes[..bytes.len() - 1])).is_err());
 
     // Inserting trailing bytes into items section even with recomputed digests must fail.
     let mut trailing = bytes.clone();
     trailing.insert(footer, 0);
     let new_footer = footer + 1;
-    let items_len = 1u64;
+    let items_len = (new_footer - 20) as u64;
     let chunks_offset = 20u64 + items_len;
     trailing[new_footer + 24..new_footer + 32].copy_from_slice(&items_len.to_le_bytes());
     trailing[new_footer + 40..new_footer + 48].copy_from_slice(&chunks_offset.to_le_bytes());
-    let items_digest = blake3::hash(&trailing[20..21]);
+    let items_digest = blake3::hash(&trailing[20..new_footer]);
     trailing[new_footer + 64..new_footer + 96].copy_from_slice(items_digest.as_bytes());
     let footer_digest = blake3::hash(&trailing[new_footer..new_footer + 128]);
     trailing[new_footer + 128..new_footer + 160].copy_from_slice(footer_digest.as_bytes());
@@ -715,7 +810,6 @@ fn test_zip_bomb_extraction_limit() {
     let err_str_single = format!("{:?}", res_single.unwrap_err());
     assert!(err_str_single.contains("Extraction size limit exceeded"));
 
-    // Verify extract_single_to_writer ALSO enforces max_extraction_size!
     let mut sink = Vec::new();
     let res_writer = Archiver::new(&archive_path)
         .with_max_extraction_size(Some(10))

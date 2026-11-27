@@ -1,7 +1,8 @@
 use crate::error::{EafError, EafResult};
 use crate::format::{
-    ArchiveIndex, ArchiveItem, CompressionLevel, EafChunk, EafMetadata, HEADER_SIZE, ItemKind,
-    MAX_CHUNK_SIZE, MAX_COMPRESSED_CHUNK_SIZE, MAX_INLINE_SIZE, MetadataLimits, parse_hex_hash,
+    ALGO_LZ4, ALGO_RAW, ALGO_ZSTD, ArchiveIndex, ArchiveItem, ChunkingConfig, ChunkingProfile,
+    CompressionLevel, EafChunk, EafMetadata, HEADER_SIZE, ItemKind, MAX_CHUNK_SIZE,
+    MAX_COMPRESSED_CHUNK_SIZE, MAX_INLINE_SIZE, MetadataLimits, parse_hex_hash,
     read_metadata_with_limits, write_metadata_with_limits,
 };
 use crate::path_security::{
@@ -18,6 +19,16 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
+
+const COPY_WRITE_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+
+/// 1-entry cache of the most recently decoded & BLAKE3-verified chunk/solid block.
+/// Eliminates redundant seeks, decompression, and hashing when extracting or verifying
+/// multiple small files packed into the same shared solid block.
+struct DecodedBlockCache {
+    hash: [u8; 32],
+    data: Vec<u8>,
+}
 
 /// The main pipeline coordinator responsible for creating archives, incrementally updating them,
 /// adding items, verifying integrity, and safely extracting contents.
@@ -41,9 +52,61 @@ impl Archiver {
         }
     }
 
-    /// Sets the compression level (Fast/Normal/Hard) used when writing file payloads.
+    /// Sets the compression level (`Fast` / `Normal` / `Hard` / `Ultra` / `Zstd(level)`).
     pub fn with_compression(mut self, level: CompressionLevel) -> Self {
         self.archive_options.compression_level = level;
+        self
+    }
+
+    /// Manual Zstandard compression level override (`1..=22`).
+    pub fn with_zstd_level(mut self, level: i32) -> Self {
+        self.archive_options.compression_level = CompressionLevel::Zstd(level);
+        self
+    }
+
+    /// Selects a preset [`ChunkingProfile`] (`Balanced`, `Dedup`, or `Archive`).
+    pub fn with_profile(mut self, profile: ChunkingProfile) -> Self {
+        self.archive_options.chunking = ChunkingConfig::from_profile(profile);
+        self
+    }
+
+    /// Replaces the full [`ChunkingConfig`] with custom parameters.
+    pub fn with_chunking(mut self, config: ChunkingConfig) -> Self {
+        self.archive_options.chunking = config;
+        self
+    }
+
+    /// Manual override for FastCDC `(min, avg, max)` chunk sizes in bytes.
+    pub fn with_chunk_sizes(mut self, min: u32, avg: u32, max: u32) -> Self {
+        self.archive_options.chunking.min_chunk_size = min;
+        self.archive_options.chunking.avg_chunk_size = avg;
+        self.archive_options.chunking.max_chunk_size = max;
+        self
+    }
+
+    /// Manual override for the small-file solid-block threshold in bytes (`0` disables solid packing).
+    pub fn with_small_file_threshold(mut self, bytes: u64) -> Self {
+        self.archive_options.chunking.small_file_threshold = bytes;
+        self
+    }
+
+    /// Manual override for the target uncompressed size of shared solid blocks in bytes.
+    pub fn with_solid_block_size(mut self, bytes: usize) -> Self {
+        self.archive_options.chunking.solid_block_target_size = bytes;
+        self
+    }
+
+    /// Manual override for inline payload threshold (used when `small_file_threshold == 0`).
+    pub fn with_inline_threshold(mut self, bytes: u64) -> Self {
+        self.archive_options.chunking.inline_threshold = bytes;
+        self
+    }
+
+    /// Opts into (`true`) or out of (`false`, default) `File::sync_all()` durability flushes
+    /// before committing archive replacements and single-file extractions.
+    pub fn with_durable(mut self, durable: bool) -> Self {
+        self.archive_options.durable = durable;
+        self.extract_options.durable = durable;
         self
     }
 
@@ -71,9 +134,9 @@ impl Archiver {
         self
     }
 
-    /// Configures the maximum number of in-flight chunks/jobs in the compression pipeline.
+    /// Configures the maximum number of in-flight chunks/blocks in the compression pipeline.
     pub fn with_max_in_flight_jobs(mut self, jobs: usize) -> Self {
-        self.archive_options.max_in_flight_jobs = jobs.max(4);
+        self.archive_options.max_in_flight_jobs = Some(jobs.max(4));
         self
     }
 
@@ -129,6 +192,7 @@ impl Archiver {
 
     /// Archives a list of scanned items into the container deterministically and atomically.
     pub fn archive(&mut self, items: &[ScannedItem]) -> EafResult<()> {
+        self.archive_options.chunking.validate()?;
         if self.cancel_token.is_cancelled() {
             return Err(EafError::Cancelled);
         }
@@ -156,7 +220,6 @@ impl Archiver {
             }
             let parent_comps = &comps[..comps.len() - 1];
             let parent_id = *path_to_id.get(parent_comps).unwrap_or(&0i64);
-
             path_to_id.insert(comps.clone(), item_id);
 
             let mut meta = scanned.metadata.clone();
@@ -201,7 +264,7 @@ impl Archiver {
             &metadata,
             &self.archive_options.metadata_limits,
         )?;
-        atomic.commit()?;
+        atomic.commit(self.archive_options.durable)?;
         Ok(())
     }
 
@@ -209,10 +272,11 @@ impl Archiver {
     ///
     /// Uses streaming BLAKE3 content digests (not just timestamps) to detect changes, including
     /// same-size edits with unchanged mtimes, kind changes, renames, and deletions. Unchanged
-    /// file chunks are compacted via zero-decompression copy in deterministic order, and the
-    /// updated archive is published atomically.
+    /// chunks and fully live solid blocks are compacted via zero-decompression copy in
+    /// deterministic order; partially dead solid blocks are cleanly repacked.
     pub fn update(&mut self, items: &[ScannedItem]) -> EafResult<()> {
         info!("Performing content-aware incremental update...");
+        self.archive_options.chunking.validate()?;
         if self.cancel_token.is_cancelled() {
             return Err(EafError::Cancelled);
         }
@@ -233,6 +297,10 @@ impl Archiver {
         scanned_sorted.sort_by(|a, b| a.0.cmp(&b.0));
 
         let mut entries: BTreeMap<Vec<String>, MergedEntry> = BTreeMap::new();
+        let mut live_bytes_per_chunk: HashMap<String, u64> = HashMap::new();
+        let mut scanned_by_path: HashMap<Vec<String>, &ScannedItem> =
+            HashMap::with_capacity(scanned_sorted.len());
+
         for (comps, scanned) in scanned_sorted {
             if self.cancel_token.is_cancelled() {
                 return Err(EafError::Cancelled);
@@ -243,6 +311,7 @@ impl Archiver {
                     comps.join("/")
                 )));
             }
+            scanned_by_path.insert(comps.clone(), scanned);
 
             if let Some(existing) = existing_by_path.get(&comps)
                 && existing.kind == scanned.metadata.kind
@@ -261,6 +330,12 @@ impl Archiver {
                                 preserved.created_at = scanned.metadata.created_at;
                                 preserved.modified_at = scanned.metadata.modified_at;
                                 preserved.accessed_at = scanned.metadata.accessed_at;
+                            }
+                            if preserved.payload.is_none() {
+                                for r in &preserved.chunks {
+                                    *live_bytes_per_chunk.entry(r.hash.clone()).or_insert(0) +=
+                                        r.uncompressed_size;
+                                }
                             }
                             entries.insert(comps, MergedEntry::Preserved(preserved));
                             continue;
@@ -292,12 +367,42 @@ impl Archiver {
             entries.insert(comps, MergedEntry::Fresh(scanned.clone()));
         }
 
+        // Repack preserved small files whose shared solid block lost members (avoids dead space).
+        let mut to_repack = Vec::new();
+        for (comps, entry) in &entries {
+            if let MergedEntry::Preserved(item) = entry
+                && item.kind == ItemKind::File
+                && item.payload.is_none()
+            {
+                let has_dead_solid = item.chunks.iter().any(|r| {
+                    if let Some(chunk) = old_metadata.chunks.get(&r.hash) {
+                        let is_solid_slice =
+                            r.block_offset > 0 || r.uncompressed_size < chunk.uncompressed_size;
+                        if is_solid_slice {
+                            let live = live_bytes_per_chunk.get(&r.hash).copied().unwrap_or(0);
+                            return live < chunk.uncompressed_size;
+                        }
+                    }
+                    false
+                });
+                if has_dead_solid {
+                    to_repack.push(comps.clone());
+                }
+            }
+        }
+        for comps in to_repack {
+            if let Some(&scanned) = scanned_by_path.get(&comps) {
+                entries.insert(comps, MergedEntry::Fresh(scanned.clone()));
+            }
+        }
+
         self.rebuild_from_merged(old_file, &old_metadata, entries)
     }
 
     /// Adds new items or updates existing items in the archive (additive merge), preserving
     /// untouched entries and writing a deterministic, atomically replaced archive.
     pub fn add(&mut self, items: &[ScannedItem]) -> EafResult<()> {
+        self.archive_options.chunking.validate()?;
         if self.cancel_token.is_cancelled() {
             return Err(EafError::Cancelled);
         }
@@ -429,41 +534,46 @@ impl Archiver {
         let mut new_metadata = EafMetadata::default();
         let mut copy_buf = Vec::new();
 
-        // Zero-decompression copy compaction for preserved chunks in deterministic order.
-        for hash in preserved_chunk_order {
-            if self.cancel_token.is_cancelled() {
-                return Err(EafError::Cancelled);
-            }
-            if new_metadata.chunks.contains_key(&hash) {
-                continue;
-            }
-            let old_chunk = old_metadata.chunks.get(&hash).ok_or_else(|| {
-                EafError::Format(format!("Preserved chunk {} missing from old archive", hash))
-            })?;
-            if old_chunk.compressed_size > MAX_COMPRESSED_CHUNK_SIZE {
-                return Err(EafError::LimitExceeded(
-                    "Preserved chunk compressed size exceeds limit".into(),
-                ));
-            }
-            old_file.seek(SeekFrom::Start(old_chunk.offset))?;
-            copy_buf.resize(old_chunk.compressed_size as usize, 0);
-            old_file.read_exact(&mut copy_buf)?;
+        // Zero-decompression copy compaction for preserved chunks using a 4 MiB write buffer.
+        {
+            let mut buffered_copy =
+                BufWriter::with_capacity(COPY_WRITE_BUFFER_BYTES, atomic.file_mut());
+            for hash in preserved_chunk_order {
+                if self.cancel_token.is_cancelled() {
+                    return Err(EafError::Cancelled);
+                }
+                if new_metadata.chunks.contains_key(&hash) {
+                    continue;
+                }
+                let old_chunk = old_metadata.chunks.get(&hash).ok_or_else(|| {
+                    EafError::Format(format!("Preserved chunk {} missing from old archive", hash))
+                })?;
+                if old_chunk.compressed_size > MAX_COMPRESSED_CHUNK_SIZE {
+                    return Err(EafError::LimitExceeded(
+                        "Preserved chunk compressed size exceeds limit".into(),
+                    ));
+                }
+                old_file.seek(SeekFrom::Start(old_chunk.offset))?;
+                copy_buf.resize(old_chunk.compressed_size as usize, 0);
+                old_file.read_exact(&mut copy_buf)?;
 
-            atomic.file_mut().write_all(&copy_buf)?;
-            let new_offset = write_offset;
-            write_offset = write_offset
-                .checked_add(old_chunk.compressed_size)
-                .ok_or_else(|| EafError::Format("Compacted archive offset overflow".into()))?;
+                buffered_copy.write_all(&copy_buf)?;
+                let new_offset = write_offset;
+                write_offset = write_offset
+                    .checked_add(old_chunk.compressed_size)
+                    .ok_or_else(|| EafError::Format("Compacted archive offset overflow".into()))?;
 
-            new_metadata.chunks.insert(
-                hash,
-                EafChunk {
-                    offset: new_offset,
-                    compressed_size: old_chunk.compressed_size,
-                    uncompressed_size: old_chunk.uncompressed_size,
-                    algorithm: old_chunk.algorithm,
-                },
-            );
+                new_metadata.chunks.insert(
+                    hash,
+                    EafChunk {
+                        offset: new_offset,
+                        compressed_size: old_chunk.compressed_size,
+                        uncompressed_size: old_chunk.uncompressed_size,
+                        algorithm: old_chunk.algorithm,
+                    },
+                );
+            }
+            buffered_copy.flush()?;
         }
 
         // Run bounded deterministic compression pipeline for fresh/modified files.
@@ -487,13 +597,13 @@ impl Archiver {
 
         // Explicitly close old_file BEFORE renaming on Windows so the target file isn't locked.
         drop(old_file);
-        atomic.commit()?;
+        atomic.commit(self.archive_options.durable)?;
         Ok(())
     }
 
     /// Verifies the full cryptographic and structural integrity of the archive:
-    /// header, footer digest, section digests, metadata invariants, every unique chunk's
-    /// decompressed size and BLAKE3 hash, and every file's whole-file BLAKE3 content hash.
+    /// header, footer digest, section digests, metadata invariants, every unique chunk/solid
+    /// block's decompressed size and BLAKE3 hash, and every file's whole-file BLAKE3 content hash.
     pub fn verify(&self) -> EafResult<VerificationReport> {
         if self.cancel_token.is_cancelled() {
             return Err(EafError::Cancelled);
@@ -520,8 +630,7 @@ impl Archiver {
             .map(|i| i.size as u64)
             .sum();
 
-        // 1. Verify every unique chunk stored in the archive payload region.
-        let mut verified_chunks = HashSet::with_capacity(metadata.chunks.len());
+        // 1. Verify every unique chunk/solid block stored in the archive payload region.
         let mut compressed_buf = Vec::new();
         let mut sorted_chunks: Vec<(&String, &EafChunk)> = metadata.chunks.iter().collect();
         sorted_chunks.sort_by_key(|(_, c)| c.offset);
@@ -535,26 +644,22 @@ impl Archiver {
             compressed_buf.resize(chunk.compressed_size as usize, 0);
             file.read_exact(&mut compressed_buf)?;
 
-            let mut sink = std::io::sink();
-            let mut dummy_hasher = blake3::Hasher::new();
-            decompress_and_verify_block(
+            let _decoded = decode_and_verify_chunk_bytes(
                 &compressed_buf,
                 chunk.algorithm,
                 chunk.uncompressed_size,
                 MAX_CHUNK_SIZE,
                 Some(&expected_hash),
-                &mut dummy_hasher,
-                &mut sink,
             )?;
 
-            verified_chunks.insert(hash_hex.clone());
             report.unique_chunks_verified += 1;
             report.total_compressed_bytes = report
                 .total_compressed_bytes
                 .saturating_add(chunk.compressed_size);
         }
 
-        // 2. Verify every item and every file's whole-file BLAKE3 content hash.
+        // 2. Verify every item and every file's whole-file BLAKE3 content hash (with 1-block cache).
+        let mut block_cache: Option<DecodedBlockCache> = None;
         let mut files_completed = 0u64;
         let mut bytes_verified = 0u64;
 
@@ -574,18 +679,16 @@ impl Archiver {
                         .content_hash
                         .ok_or_else(|| EafError::Format("File item missing content hash".into()))?;
                     let mut whole_hasher = blake3::Hasher::new();
-                    let mut sink = std::io::sink();
 
                     if let Some(ref payload) = item.payload {
-                        decompress_and_verify_block(
+                        let decoded = decode_and_verify_chunk_bytes(
                             payload,
                             item.payload_algorithm,
                             item.size as u64,
                             MAX_INLINE_SIZE,
                             None,
-                            &mut whole_hasher,
-                            &mut sink,
                         )?;
+                        whole_hasher.update(&decoded);
                         report.total_compressed_bytes = report
                             .total_compressed_bytes
                             .saturating_add(payload.len() as u64);
@@ -601,19 +704,16 @@ impl Archiver {
                                 ))
                             })?;
                             let expected_chunk_hash = parse_hex_hash(&chunk_ref.hash)?;
-                            file.seek(SeekFrom::Start(chunk.offset))?;
-                            compressed_buf.resize(chunk.compressed_size as usize, 0);
-                            file.read_exact(&mut compressed_buf)?;
-
-                            decompress_and_verify_block(
-                                &compressed_buf,
-                                chunk.algorithm,
-                                chunk.uncompressed_size,
-                                MAX_CHUNK_SIZE,
-                                Some(&expected_chunk_hash),
-                                &mut whole_hasher,
-                                &mut sink,
+                            let slice = load_verified_slice(
+                                &mut file,
+                                chunk,
+                                expected_chunk_hash,
+                                chunk_ref.block_offset,
+                                chunk_ref.uncompressed_size,
+                                &mut compressed_buf,
+                                &mut block_cache,
                             )?;
+                            whole_hasher.update(slice);
                         }
                     }
 
@@ -656,7 +756,7 @@ impl Archiver {
     }
 
     /// Extracts all items from the archive safely using private staging, no-follow operations,
-    /// BLAKE3 hash verification, and atomic publication into `output_dir`.
+    /// BLAKE3 hash verification, solid-block caching, and atomic publication into `output_dir`.
     pub fn extract_all(&self, output_dir: &Path) -> EafResult<()> {
         info!("Extracting all items to {}", output_dir.display());
         if self.cancel_token.is_cancelled() {
@@ -748,6 +848,7 @@ impl Archiver {
         let mut files_completed = 0u64;
         let mut total_extracted_bytes = 0u64;
         let mut compressed_buf = Vec::new();
+        let mut block_cache: Option<DecodedBlockCache> = None;
 
         // Pass 1: create all directories first.
         for (comps, item) in &item_paths {
@@ -765,13 +866,30 @@ impl Archiver {
         }
 
         // Pass 2: create and verify all regular files inside the private staging directory.
-        for (comps, item) in &item_paths {
+        // Group extraction in chunk-offset order so files sharing a solid block hit `block_cache`!
+        let mut file_indices: Vec<usize> = item_paths
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, (_, item))| (item.kind == ItemKind::File).then_some(idx))
+            .collect();
+        file_indices.sort_by_key(|&idx| {
+            let item = item_paths[idx].1;
+            item.chunks
+                .first()
+                .and_then(|r| {
+                    metadata
+                        .chunks
+                        .get(&r.hash)
+                        .map(|c| (c.offset, r.block_offset))
+                })
+                .unwrap_or((u64::MAX, 0))
+        });
+
+        for idx in file_indices {
             if self.cancel_token.is_cancelled() {
                 return Err(EafError::Cancelled);
             }
-            if item.kind != ItemKind::File {
-                continue;
-            }
+            let (ref comps, item) = item_paths[idx];
             let comp_refs: Vec<&str> = comps.iter().map(|s| s.as_str()).collect();
             debug!("Extracting staged file: {}", comps.join("/"));
 
@@ -789,15 +907,15 @@ impl Archiver {
                     item.size as u64,
                     self.extract_options.max_extraction_size,
                 )?;
-                decompress_and_verify_block(
+                let decoded = decode_and_verify_chunk_bytes(
                     compressed_data,
                     item.payload_algorithm,
                     item.size as u64,
                     MAX_INLINE_SIZE,
                     None,
-                    &mut whole_hasher,
-                    &mut writer,
                 )?;
+                whole_hasher.update(&decoded);
+                writer.write_all(&decoded)?;
             } else {
                 let mut file_bytes_written = 0u64;
                 for chunk_ref in &item.chunks {
@@ -814,25 +932,23 @@ impl Archiver {
 
                     total_extracted_bytes = check_add_extraction_limit(
                         total_extracted_bytes,
-                        chunk.uncompressed_size,
+                        chunk_ref.uncompressed_size,
                         self.extract_options.max_extraction_size,
                     )?;
 
-                    file.seek(SeekFrom::Start(chunk.offset))?;
-                    compressed_buf.resize(chunk.compressed_size as usize, 0);
-                    file.read_exact(&mut compressed_buf)?;
-
-                    decompress_and_verify_block(
-                        &compressed_buf,
-                        chunk.algorithm,
-                        chunk.uncompressed_size,
-                        MAX_CHUNK_SIZE,
-                        Some(&expected_chunk_hash),
-                        &mut whole_hasher,
-                        &mut writer,
+                    let slice = load_verified_slice(
+                        &mut file,
+                        chunk,
+                        expected_chunk_hash,
+                        chunk_ref.block_offset,
+                        chunk_ref.uncompressed_size,
+                        &mut compressed_buf,
+                        &mut block_cache,
                     )?;
+                    whole_hasher.update(slice);
+                    writer.write_all(slice)?;
 
-                    file_bytes_written += chunk.uncompressed_size;
+                    file_bytes_written += chunk_ref.uncompressed_size;
                     if let Some(ref sink) = self.progress_sink {
                         let decision = sink.report(&ProgressEvent {
                             phase: ProgressPhase::Extracting,
@@ -983,7 +1099,7 @@ impl Archiver {
             writer.flush()?;
         }
         let _ = set_file_timestamps(atomic.file(), item.modified_at, item.accessed_at);
-        atomic.commit()?;
+        atomic.commit(self.extract_options.durable)?;
         Ok(())
     }
 
@@ -1032,16 +1148,14 @@ impl Archiver {
         let mut whole_hasher = blake3::Hasher::new();
 
         if let Some(ref compressed_data) = item.payload {
-            let mut decoded = Vec::new();
-            decompress_and_verify_block(
+            let decoded = decode_and_verify_chunk_bytes(
                 compressed_data,
                 item.payload_algorithm,
                 total_size,
                 MAX_INLINE_SIZE,
                 None,
-                &mut whole_hasher,
-                &mut decoded,
             )?;
+            whole_hasher.update(&decoded);
             if whole_hasher.finalize().as_bytes() != &expected_content_hash {
                 return Err(EafError::Integrity(format!(
                     "Inline file BLAKE3 content hash mismatch for '{}'",
@@ -1073,6 +1187,7 @@ impl Archiver {
         let mut bytes_written = 0u64;
         let mut expected_pos = 0u64;
         let mut compressed_buf = Vec::new();
+        let mut block_cache: Option<DecodedBlockCache> = None;
 
         for chunk_ref in &item.chunks {
             if self.cancel_token.is_cancelled() {
@@ -1090,29 +1205,24 @@ impl Archiver {
                         chunk_ref.hash
                     ))
                 })?;
-            if chunk.uncompressed_size != chunk_ref.uncompressed_size {
-                return Err(EafError::Format("Chunk size mismatch with index".into()));
-            }
 
             bytes_written = check_add_extraction_limit(
                 bytes_written,
-                chunk.uncompressed_size,
+                chunk_ref.uncompressed_size,
                 self.extract_options.max_extraction_size,
             )?;
 
-            archive_file.seek(SeekFrom::Start(chunk.offset))?;
-            compressed_buf.resize(chunk.compressed_size as usize, 0);
-            archive_file.read_exact(&mut compressed_buf)?;
-
-            decompress_and_verify_block(
-                &compressed_buf,
-                chunk.algorithm,
-                chunk.uncompressed_size,
-                MAX_CHUNK_SIZE,
-                Some(&expected_chunk_hash),
-                &mut whole_hasher,
-                writer,
+            let slice = load_verified_slice(
+                archive_file,
+                &chunk,
+                expected_chunk_hash,
+                chunk_ref.block_offset,
+                chunk_ref.uncompressed_size,
+                &mut compressed_buf,
+                &mut block_cache,
             )?;
+            whole_hasher.update(slice);
+            writer.write_all(slice)?;
 
             expected_pos = bytes_written;
 
@@ -1270,18 +1380,55 @@ fn check_add_extraction_limit(current: u64, add: u64, limit: Option<u64>) -> Eaf
     Ok(next)
 }
 
-/// Decompresses a single compressed block (chunk or inline payload), strictly enforcing both
-/// compressed and decompressed size bounds, verifying exact decoded size and optional chunk
-/// BLAKE3 hash BEFORE writing any bytes to `writer`.
-pub(crate) fn decompress_and_verify_block<W: Write>(
+fn load_verified_slice<'a>(
+    file: &mut File,
+    chunk: &EafChunk,
+    expected_hash: [u8; 32],
+    block_offset: u64,
+    slice_len: u64,
+    compressed_buf: &mut Vec<u8>,
+    cache: &'a mut Option<DecodedBlockCache>,
+) -> EafResult<&'a [u8]> {
+    let hit = cache.as_ref().is_some_and(|c| c.hash == expected_hash);
+    if !hit {
+        file.seek(SeekFrom::Start(chunk.offset))?;
+        compressed_buf.resize(chunk.compressed_size as usize, 0);
+        file.read_exact(compressed_buf)?;
+
+        let decoded = decode_and_verify_chunk_bytes(
+            compressed_buf,
+            chunk.algorithm,
+            chunk.uncompressed_size,
+            MAX_CHUNK_SIZE,
+            Some(&expected_hash),
+        )?;
+        *cache = Some(DecodedBlockCache {
+            hash: expected_hash,
+            data: decoded,
+        });
+    }
+
+    let data = &cache.as_ref().expect("cache populated").data;
+    let start = usize::try_from(block_offset)
+        .map_err(|_| EafError::Format("Chunk slice offset overflow".into()))?;
+    let len = usize::try_from(slice_len)
+        .map_err(|_| EafError::Format("Chunk slice length overflow".into()))?;
+    let end = start
+        .checked_add(len)
+        .ok_or_else(|| EafError::Format("Chunk slice end overflow".into()))?;
+    data.get(start..end)
+        .ok_or_else(|| EafError::Format("Chunk slice extends past decoded block".into()))
+}
+
+/// Decodes a compressed or raw block, strictly enforcing compressed and uncompressed size bounds,
+/// exact decoded size, and optional BLAKE3 chunk hash verification.
+pub(crate) fn decode_and_verify_chunk_bytes(
     compressed: &[u8],
     algorithm: u8,
     expected_size: u64,
     max_uncompressed_size: u64,
     expected_chunk_hash: Option<&[u8; 32]>,
-    whole_file_hasher: &mut blake3::Hasher,
-    writer: &mut W,
-) -> EafResult<()> {
+) -> EafResult<Vec<u8>> {
     if compressed.len() as u64 > MAX_COMPRESSED_CHUNK_SIZE {
         return Err(EafError::LimitExceeded(
             "Compressed block exceeds maximum allowed size".into(),
@@ -1297,7 +1444,13 @@ pub(crate) fn decompress_and_verify_block<W: Write>(
         .map_err(|_| EafError::LimitExceeded("Decoded size exceeds addressable memory".into()))?;
 
     let uncompressed = match algorithm {
-        1 => {
+        ALGO_RAW => {
+            if compressed.len() != expected {
+                return Err(EafError::Format("Raw block size mismatch".into()));
+            }
+            compressed.to_vec()
+        }
+        ALGO_LZ4 => {
             let prefix: [u8; 4] = compressed
                 .get(..4)
                 .ok_or_else(|| EafError::Format("Missing LZ4 size prefix".into()))?
@@ -1309,7 +1462,7 @@ pub(crate) fn decompress_and_verify_block<W: Write>(
             lz4_flex::block::decompress(&compressed[4..], expected)
                 .map_err(|e| EafError::Compression(e.to_string()))?
         }
-        0 => {
+        ALGO_ZSTD => {
             let decoder = zstd::stream::read::Decoder::new(compressed)
                 .map_err(|e| EafError::Compression(e.to_string()))?;
             let mut data = Vec::with_capacity(expected);
@@ -1333,7 +1486,5 @@ pub(crate) fn decompress_and_verify_block<W: Write>(
         }
     }
 
-    whole_file_hasher.update(&uncompressed);
-    writer.write_all(&uncompressed)?;
-    Ok(())
+    Ok(uncompressed)
 }

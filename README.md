@@ -6,13 +6,21 @@ A high-performance, hardened file container and archiving library written in Rus
 
 ## Features
 
-- **Streaming Content-Defined Chunking (FastCDC)** – Streams files across buffer boundaries to match whole-file chunking with bounded memory.
-- **Cryptographic Deduplication & Integrity (BLAKE3)** – Stores duplicate chunks once and verifies both per-chunk and whole-file BLAKE3 hashes on extraction and via `Archiver::verify()`.
-- **Dual-Mode Compression** – LZ4 (`CompressionLevel::Fast`) for speed or Zstandard (`Normal` level 3 / `Hard` level 19) for ratio.
-- **Bounded Deterministic Pipeline** – Configurable bounded worker pool with explicit `CancellationToken` / progress cancellation and byte-for-byte reproducible archive output.
-- **Seekable Versioned Binary Index** – Length-prefixed postcard item records plus a sorted 64-byte fixed-record chunk index supporting `O(log N)` on-disk binary search (`ArchiveIndex`) and checksummed 160-byte footer (`EAFIDX03`, version 2).
-- **Hardened Extraction & Atomic Publication** – Extracts into a private staging directory using no-follow operations (`openat`/`mkdirat`/`symlinkat` with `O_NOFOLLOW` on Unix; `FILE_FLAG_OPEN_REPARSE_POINT` and reparse-point checks on Windows), explicit `SymlinkPolicy`, cross-platform unsafe-name/ADS/reserved-name rejection, case-collision detection, and atomic publication/replacement.
-- **Content-Aware Incremental Updates** – Uses streaming BLAKE3 digests rather than mtime-only heuristics to catch same-size edits with unchanged timestamps and kind changes while compacting unchanged chunks without decompression.
+- **Configurable FastCDC Chunking & Solid Small-File Packing** – Preset profiles (`Balanced` default, `Dedup`, `Archive`) plus manual overrides for FastCDC `(min, avg, max)` chunk sizes, small-file solid-block threshold, solid-block target size, and inline threshold.
+- **Cryptographic Deduplication & Integrity (BLAKE3)** – Pre-compression deduplication stores duplicate chunks/blocks once and verifies both per-chunk and whole-file BLAKE3 hashes on extraction and via `Archiver::verify()`.
+- **Adaptive Compression with Raw Bypass** – LZ4 (`Fast`), Zstd-3 (`Normal`), Zstd-9 (`Hard`), Zstd-19 (`Ultra`), or manual `CompressionLevel::Zstd(1..=22)`, with automatic Raw/Stored bypass (`ALGO_RAW`) for incompressible data so archives never expand incompressible blocks.
+- **Full-Core Bounded Deterministic Pipeline** – Zero-copy windowed FastCDC chunker, single-pass hashing on single-chunk files, 4 MiB buffered writes, opt-in `durable` (`sync_all`) flushes (default `false` for speed), explicit `CancellationToken` / progress cancellation, and byte-for-byte reproducible output.
+- **Compact Seekable Versioned Binary Index (Format v3)** – Zstd-compressed length-prefixed postcard items referencing chunks by compact `u32` indices, paired with an uncompressed sorted 64-byte fixed-record chunk index supporting `O(1)` index reads and `O(log N)` on-disk binary search (`ArchiveIndex`), plus a 160-byte checksummed footer (`EAFIDX03`, version 3).
+- **Hardened Extraction & Atomic Publication** – Private staging directory with no-follow operations (`openat`/`mkdirat`/`symlinkat` + `O_NOFOLLOW` on Unix; `FILE_FLAG_OPEN_REPARSE_POINT`, `FILE_ATTRIBUTE_REPARSE_POINT` checks, and case-collision rejection on Windows), explicit `SymlinkPolicy`, 1-block decoded cache for fast solid-block extraction, and atomic publication/replacement.
+- **Content-Aware Incremental Updates** – Streaming BLAKE3 content fingerprints detect same-size edits with unchanged mtimes and kind changes while zero-decompression compacting unchanged chunks and cleanly repacking partially dead solid blocks.
+
+### Profiles & Manual Overrides
+
+| Profile | FastCDC (min / avg / max) | Small-file solid threshold | Solid block target | Best for |
+| --- | --- | --- | --- | --- |
+| `ChunkingProfile::Balanced` *(default)* | 256 KiB / 1 MiB / 4 MiB | 64 KiB | 2 MiB | General archiving (high ratio + high speed) |
+| `ChunkingProfile::Dedup` | 16 KiB / 64 KiB / 256 KiB | 0 (4 KiB inline) | 256 KiB | Backup-style fine-grained deduplication |
+| `ChunkingProfile::Archive` | 512 KiB / 2 MiB / 4 MiB | 256 KiB | 4 MiB | Maximum compression ratio |
 
 ### Binary Format Overview (Clean Break)
 
@@ -20,10 +28,10 @@ The core runtime rejects legacy `Pack` and `EAF\x02` archives. An optional stand
 
 Layout:
 1. **Header (20 bytes)**: `EAF\x03` followed by 16 reserved zero bytes.
-2. **Payload Region**: Deduplicated compressed chunks in deterministic order.
-3. **Items Section**: Sequence of `u32`-length-prefixed postcard `ArchiveItem` records (decoded with bounded allocation visitors).
-4. **Seekable Chunk Index Section**: Sorted array of fixed 64-byte records (`[u8; 32]` BLAKE3 hash, `u64` offset, `u64` compressed size, `u64` uncompressed size, `u8` algorithm, 7 zero bytes).
-5. **Footer (160 bytes)**: `EAFIDX03`, version (`2`), flags (`0`), items/chunks offsets, lengths, counts, `items_digest`, `chunks_digest`, and `footer_digest` (all BLAKE3).
+2. **Payload Region**: Deduplicated compressed/raw chunks and shared solid blocks in deterministic order.
+3. **Items Section**: Zstd-compressed sequence of `u32`-length-prefixed postcard item records referencing chunks via `u32` index + `block_offset` + `uncompressed_size` (decoded with bounded allocation visitors).
+4. **Seekable Chunk Index Section**: Sorted array of fixed 64-byte records (`[u8; 32]` BLAKE3 hash, `u64` offset, `u64` stored size, `u64` uncompressed size, `u8` algorithm `0=Zstd / 1=LZ4 / 2=Raw`, 7 zero bytes).
+5. **Footer (160 bytes)**: `EAFIDX03`, version (`3`), flags (`FLAG_ITEMS_COMPRESSED`), items/chunks offsets, lengths, counts, `items_digest`, `chunks_digest`, and `footer_digest` (all BLAKE3).
 
 > **Note:** BLAKE3 digests detect accidental corruption and truncation; they do not provide authenticated encryption or protect against an attacker who can forge the entire archive.
 
@@ -52,10 +60,12 @@ eaf-core = { path = "path/to/eaf-core" }
 
 ### Quick Usage
 
-#### 1. Archiving a Directory (Deterministic / Reproducible)
+#### 1. Archiving a Directory (Profiles, Overrides, & Opt-in Durability)
 ```rust
 use std::path::Path;
-use eaf_core::{archiver::Archiver, traversal::scan_path, CompressionLevel};
+use eaf_core::{
+    archiver::Archiver, traversal::scan_path, ChunkingProfile, CompressionLevel,
+};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let source_dir = Path::new("my_folder");
@@ -64,8 +74,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let scanned_items = scan_path(source_dir)?;
 
     let mut archiver = Archiver::new(&archive_path)
-        .with_compression(CompressionLevel::Normal)
+        .with_profile(ChunkingProfile::Balanced) // Balanced (default), Dedup, or Archive
+        .with_compression(CompressionLevel::Normal) // Fast (LZ4), Normal (Zstd-3), Hard (Zstd-9), Ultra (Zstd-19), or Zstd(n)
+        .with_durable(false) // Opt-in `sync_all()` crash durability (default: false for max speed)
         .with_reproducible(true);
+
+    // Optional manual overrides:
+    // .with_chunk_sizes(256 * 1024, 1024 * 1024, 4 * 1024 * 1024)
+    // .with_small_file_threshold(64 * 1024)
+    // .with_solid_block_size(2 * 1024 * 1024)
+    // .with_zstd_level(6)
 
     archiver.archive(&scanned_items)?;
     Ok(())
@@ -86,14 +104,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_symlink_policy(SymlinkPolicy::SafeRelative);
 
     let report = archiver.verify()?;
-    println!("Verified {} files ({} chunks)", report.files_verified, report.unique_chunks_verified);
+    println!(
+        "Verified {} files ({} unique chunks/blocks)",
+        report.files_verified, report.unique_chunks_verified
+    );
 
     archiver.extract_all(destination_dir)?;
     Ok(())
 }
 ```
 
-#### 3. Listing Archive Contents (Streaming, Without Loading Chunk Index)
+#### 3. Listing Archive Contents (Streaming)
 ```rust
 use std::path::Path;
 use eaf_core::list_items;
@@ -109,48 +130,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ---
 
-## Advanced Controls
-
-### Progress & Cooperative Cancellation
-Use `CancellationToken` or `with_progress_control` for aggregate progress reporting and clean cancellation:
-
-```rust
-use eaf_core::{archiver::Archiver, CancellationToken, ProgressDecision};
-
-let token = CancellationToken::new();
-let archiver = Archiver::new(archive_path)
-    .with_cancellation_token(token.clone())
-    .with_progress_control(|event| {
-        println!(
-            "[{:?}] {}/{} files ({}/{} bytes)",
-            event.phase,
-            event.files_completed,
-            event.total_files,
-            event.total_bytes_processed,
-            event.total_bytes
-        );
-        ProgressDecision::Continue
-    });
-```
-
-### Extraction Security Controls
-- **Race-Free Private Staging**: Extracts into a freshly created private staging directory and publishes atomically where supported, refusing to traverse or replace pre-existing symlinks or Windows directory junctions/reparse points.
-- **Cross-Platform Path Hygiene**: Rejects `..`, path separators, NUL/control characters, Windows Alternate Data Streams (`:`), trailing dots/spaces, Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM0`-`COM9`, `LPT0`-`LPT9`), and case-insensitive sibling collisions.
-- **Explicit `SymlinkPolicy`**: `SafeRelative` (default, validates relative bounds and blocks chained symlinks, creating symlinks only after regular files), `Reject`, or `Skip`.
-- **Bounded Resources**: `MetadataLimits` caps section bytes, item/chunk counts, nesting depth, and per-record decoding allocations; `.with_max_extraction_size(Some(bytes))` bounds cumulative decompressed output across all extraction entry points.
-
----
-
-## Contributing & Verification
+## Verification
 
 ```bash
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 cargo test --all-targets
 cargo bench
-```
-
-To test the standalone legacy migration tool:
-```bash
 cd tools/eaf-migrate && cargo test
 ```

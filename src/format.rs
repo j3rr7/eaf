@@ -16,17 +16,28 @@ pub const CHUNK_INDEX_ENTRY_SIZE: u64 = 64;
 pub const HEADER_MAGIC: &[u8; 4] = b"EAF\x03";
 /// Metadata/index footer magic bytes.
 pub const FOOTER_MAGIC: &[u8; 8] = b"EAFIDX03";
-/// Current sectioned index format schema version.
-pub const FORMAT_VERSION: u32 = 2;
-/// Maximum uncompressed size of an inline file payload stored inside item metadata.
-pub const MAX_INLINE_SIZE: u64 = 4096;
-/// Maximum uncompressed size of a single FastCDC chunk.
-pub const MAX_CHUNK_SIZE: u64 = 262_144;
+/// Current sectioned index format schema version (v3: compressed items, `u32` chunk indices,
+/// solid-block slices, and Raw/Stored bypass).
+pub const FORMAT_VERSION: u32 = 3;
+/// Footer flag indicating the items section is Zstd-compressed on disk.
+pub const FLAG_ITEMS_COMPRESSED: u32 = 1 << 0;
+
+/// Compression algorithm ID: Zstandard.
+pub const ALGO_ZSTD: u8 = 0;
+/// Compression algorithm ID: LZ4 block (with 4-byte LE uncompressed size prefix).
+pub const ALGO_LZ4: u8 = 1;
+/// Compression algorithm ID: Raw / Stored (uncompressed bypass for incompressible blocks).
+pub const ALGO_RAW: u8 = 2;
+
+/// Maximum uncompressed size of an inline file payload stored directly inside item metadata.
+pub const MAX_INLINE_SIZE: u64 = 64 * 1024;
+/// Maximum uncompressed size of a single FastCDC chunk or shared solid block (8 MiB).
+pub const MAX_CHUNK_SIZE: u64 = 8 * 1024 * 1024;
 /// Maximum compressed size of a single chunk or inline payload.
-pub const MAX_COMPRESSED_CHUNK_SIZE: u64 = 1024 * 1024;
+pub const MAX_COMPRESSED_CHUNK_SIZE: u64 = MAX_CHUNK_SIZE + 65_536;
 /// Maximum number of bytes accepted in a single length-prefixed item record by default.
 pub const DEFAULT_MAX_ITEM_RECORD_BYTES: usize = 4 * 1024 * 1024;
-/// Maximum size of the items section by default (100 MiB).
+/// Maximum uncompressed size of the items section by default (100 MiB).
 pub const DEFAULT_MAX_ITEMS_SECTION_BYTES: u64 = 100 * 1024 * 1024;
 /// Maximum size of the chunk index section by default (256 MiB = 4,194,304 chunks).
 pub const DEFAULT_MAX_CHUNKS_SECTION_BYTES: u64 = 256 * 1024 * 1024;
@@ -34,7 +45,7 @@ pub const DEFAULT_MAX_CHUNKS_SECTION_BYTES: u64 = 256 * 1024 * 1024;
 /// Configurable resource bounds enforced during archive header, footer, and metadata decoding.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MetadataLimits {
-    /// Maximum total bytes allowed in the items section.
+    /// Maximum total bytes allowed in the items section (both on-disk and decompressed).
     pub max_items_section_bytes: u64,
     /// Maximum total bytes allowed in the fixed-record chunk index section.
     pub max_chunks_section_bytes: u64,
@@ -73,6 +84,111 @@ impl Default for MetadataLimits {
     }
 }
 
+/// High-level preset profiles balancing compression ratio, throughput, and dedup granularity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ChunkingProfile {
+    /// Default all-around profile: 256 KiB min / 1 MiB avg / 4 MiB max FastCDC chunks,
+    /// packing files <= 64 KiB into 2 MiB shared solid blocks.
+    #[default]
+    Balanced,
+    /// Fine-grained deduplication profile (backup-style): 16 KiB min / 64 KiB avg /
+    /// 256 KiB max FastCDC chunks, with 4 KiB inline payloads.
+    Dedup,
+    /// High compression ratio profile: 512 KiB min / 2 MiB avg / 4 MiB max FastCDC chunks,
+    /// packing files <= 256 KiB into 4 MiB shared solid blocks.
+    Archive,
+}
+
+/// Detailed FastCDC chunking and small-file packing parameters.
+///
+/// Created from a [`ChunkingProfile`] preset and individually overridable via manual settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChunkingConfig {
+    /// FastCDC minimum chunk size in bytes (`>= 64`, `<= avg_chunk_size`).
+    pub min_chunk_size: u32,
+    /// FastCDC target average chunk size in bytes (`>= min_chunk_size`, `<= max_chunk_size`).
+    pub avg_chunk_size: u32,
+    /// FastCDC maximum chunk size in bytes (`>= avg_chunk_size`, `<= MAX_CHUNK_SIZE`).
+    pub max_chunk_size: u32,
+    /// Files with size `<= small_file_threshold` are grouped into shared solid blocks for
+    /// cross-file compression. Set to `0` to disable solid packing.
+    pub small_file_threshold: u64,
+    /// Target uncompressed size of each shared solid block (`<= MAX_CHUNK_SIZE`).
+    pub solid_block_target_size: usize,
+    /// When solid packing is disabled (or for files smaller than this when `small_file_threshold == 0`),
+    /// files `<= inline_threshold` are stored inline in item metadata (`<= MAX_INLINE_SIZE`).
+    pub inline_threshold: u64,
+}
+
+impl Default for ChunkingConfig {
+    fn default() -> Self {
+        Self::from_profile(ChunkingProfile::Balanced)
+    }
+}
+
+impl ChunkingConfig {
+    /// Builds a [`ChunkingConfig`] from a preset [`ChunkingProfile`].
+    pub const fn from_profile(profile: ChunkingProfile) -> Self {
+        match profile {
+            ChunkingProfile::Balanced => Self {
+                min_chunk_size: 256 * 1024,
+                avg_chunk_size: 1024 * 1024,
+                max_chunk_size: 4 * 1024 * 1024,
+                small_file_threshold: 64 * 1024,
+                solid_block_target_size: 2 * 1024 * 1024,
+                inline_threshold: 0,
+            },
+            ChunkingProfile::Dedup => Self {
+                min_chunk_size: 16 * 1024,
+                avg_chunk_size: 64 * 1024,
+                max_chunk_size: 256 * 1024,
+                small_file_threshold: 0,
+                solid_block_target_size: 256 * 1024,
+                inline_threshold: 4096,
+            },
+            ChunkingProfile::Archive => Self {
+                min_chunk_size: 512 * 1024,
+                avg_chunk_size: 2 * 1024 * 1024,
+                max_chunk_size: 4 * 1024 * 1024,
+                small_file_threshold: 256 * 1024,
+                solid_block_target_size: 4 * 1024 * 1024,
+                inline_threshold: 0,
+            },
+        }
+    }
+
+    /// Validates all chunking and solid-packing parameters against format bounds.
+    pub fn validate(&self) -> EafResult<()> {
+        if self.min_chunk_size < 64
+            || self.min_chunk_size > self.avg_chunk_size
+            || self.avg_chunk_size > self.max_chunk_size
+            || (self.max_chunk_size as u64) > MAX_CHUNK_SIZE
+        {
+            return Err(EafError::Format(format!(
+                "Invalid FastCDC chunk sizes (min={}, avg={}, max={}, limit={})",
+                self.min_chunk_size, self.avg_chunk_size, self.max_chunk_size, MAX_CHUNK_SIZE
+            )));
+        }
+        if self.small_file_threshold > 0
+            && (self.solid_block_target_size == 0
+                || (self.solid_block_target_size as u64) > MAX_CHUNK_SIZE
+                || self.small_file_threshold > self.solid_block_target_size as u64)
+        {
+            return Err(EafError::Format(format!(
+                "Invalid solid block config (small_file_threshold={}, solid_block_target_size={}, limit={})",
+                self.small_file_threshold, self.solid_block_target_size, MAX_CHUNK_SIZE
+            )));
+        }
+        if self.inline_threshold > MAX_INLINE_SIZE {
+            return Err(EafError::Format(format!(
+                "Inline threshold {} exceeds maximum {}",
+                self.inline_threshold, MAX_INLINE_SIZE
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// The kind of node stored in the archive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ItemKind {
@@ -92,23 +208,29 @@ pub enum CompressionLevel {
     /// Balanced standard compression using Zstandard (level 3).
     #[default]
     Normal,
-    /// Maximum strength compression using Zstandard (level 19).
+    /// High-ratio compression using Zstandard (level 9 — fast strong compression).
     Hard,
+    /// Maximum compression using Zstandard (level 19 — slowest, smallest output).
+    Ultra,
+    /// Explicit manual Zstandard compression level override (clamped to `1..=22`).
+    Zstd(i32),
 }
 
 impl CompressionLevel {
     /// Maps the CompressionLevel enum to its corresponding Zstd compression level value.
     pub fn to_zstd_level(&self) -> i32 {
-        match self {
+        match *self {
             CompressionLevel::Fast => 1,
             CompressionLevel::Normal => 3,
-            CompressionLevel::Hard => 19,
+            CompressionLevel::Hard => 9,
+            CompressionLevel::Ultra => 19,
+            CompressionLevel::Zstd(lvl) => lvl.clamp(1, 22),
         }
     }
 }
 
 /// Represents the metadata record for an item in the archive.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArchiveItem {
     /// The unique identifier in the archive, or None if not yet saved.
     pub id: Option<i64>,
@@ -128,40 +250,101 @@ pub struct ArchiveItem {
     pub accessed_at: Option<i64>,
     /// Uncompressed size of the file in bytes, or 0 for directories/symlinks.
     pub size: i64,
-    /// Pre-calculated compressed size.
+    /// Pre-calculated compressed size (proportional for slices of shared solid blocks).
     pub compressed_size: i64,
     /// BLAKE3 digest of the full uncompressed file content (`Some` for files, `None` otherwise).
     pub content_hash: Option<[u8; 32]>,
-    /// Inlined compressed payload if <= 4KB.
+    /// Inlined compressed payload (used when inline mode is enabled).
     pub payload: Option<Vec<u8>>,
-    /// Payload algorithm: 0 = Zstd, 1 = LZ4.
+    /// Payload algorithm: 0 = Zstd, 1 = LZ4, 2 = Raw.
     pub payload_algorithm: u8,
-    /// Ordered list of chunks making up a large file.
+    /// Ordered list of chunk/solid-block slices making up a file.
     pub chunks: Vec<ItemChunkRef>,
 }
 
-/// Reference to a deduplicated chunk belonging to a file item.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// Reference to a deduplicated chunk or slice inside a shared solid block belonging to a file item.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ItemChunkRef {
-    /// Lowercase hex BLAKE3 hash of the unique chunk.
+    /// Lowercase hex BLAKE3 hash of the unique chunk or solid block.
     pub hash: String,
     /// Position within the uncompressed file.
     pub file_pos: u64,
-    /// Size of this uncompressed chunk.
+    /// Byte offset inside the decompressed chunk/block (`0` for dedicated chunks;
+    /// `>= 0` for small files packed inside a shared solid block).
+    pub block_offset: u64,
+    /// Size of this slice in uncompressed bytes.
     pub uncompressed_size: u64,
 }
 
-/// Location and compression metadata for a unique chunk stored in the archive payload region.
+/// Compact on-wire chunk reference storing a `u32` index into the sorted chunk index table
+/// instead of a 64-byte hex string and redundant `file_pos`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+struct ItemChunkRefWire {
+    chunk_idx: u32,
+    block_offset: u64,
+    uncompressed_size: u64,
+}
+
+#[derive(Serialize)]
+struct ArchiveItemWireRef<'a> {
+    id: Option<i64>,
+    parent_id: i64,
+    kind: ItemKind,
+    name: &'a str,
+    symlink_target: Option<&'a str>,
+    created_at: Option<i64>,
+    modified_at: Option<i64>,
+    accessed_at: Option<i64>,
+    size: i64,
+    compressed_size: i64,
+    content_hash: Option<[u8; 32]>,
+    payload: Option<&'a [u8]>,
+    payload_algorithm: u8,
+    chunks: Vec<ItemChunkRefWire>,
+}
+
+#[derive(Debug, Clone)]
+struct ArchiveItemWireOwned {
+    id: Option<i64>,
+    parent_id: i64,
+    kind: ItemKind,
+    name: String,
+    symlink_target: Option<String>,
+    created_at: Option<i64>,
+    modified_at: Option<i64>,
+    accessed_at: Option<i64>,
+    size: i64,
+    compressed_size: i64,
+    content_hash: Option<[u8; 32]>,
+    payload: Option<Vec<u8>>,
+    payload_algorithm: u8,
+    chunks: Vec<ItemChunkRefWire>,
+}
+
+/// Location and compression metadata for a unique chunk or solid block in the archive payload region.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EafChunk {
     /// Offset in the archive file.
     pub offset: u64,
-    /// Size of the compressed data in the archive.
+    /// Size of the stored data in the archive.
     pub compressed_size: u64,
     /// Size of the uncompressed data.
     pub uncompressed_size: u64,
-    /// Compression algorithm: 0 = Zstd, 1 = LZ4.
+    /// Compression algorithm: 0 = Zstd, 1 = LZ4, 2 = Raw.
     pub algorithm: u8,
+}
+
+/// Computes the deterministic compressed size attributed to a slice of `chunk`.
+pub fn slice_compressed_size(chunk: &EafChunk, slice_uncompressed: u64) -> u64 {
+    if slice_uncompressed == 0 || chunk.uncompressed_size == 0 {
+        return 0;
+    }
+    if slice_uncompressed == chunk.uncompressed_size {
+        chunk.compressed_size
+    } else {
+        ((chunk.compressed_size as u128 * slice_uncompressed as u128)
+            .div_ceil(chunk.uncompressed_size as u128)) as u64
+    }
 }
 
 /// Full in-memory representation of archive items and chunk table.
@@ -200,21 +383,9 @@ impl ChunkIndexEntry {
         }
         let mut hash = [0u8; 32];
         hash.copy_from_slice(&bytes[0..32]);
-        let offset = u64::from_le_bytes(
-            bytes[32..40]
-                .try_into()
-                .map_err(|_| EafError::Format("Invalid chunk offset bytes".into()))?,
-        );
-        let compressed_size = u64::from_le_bytes(
-            bytes[40..48]
-                .try_into()
-                .map_err(|_| EafError::Format("Invalid chunk compressed size bytes".into()))?,
-        );
-        let uncompressed_size = u64::from_le_bytes(
-            bytes[48..56]
-                .try_into()
-                .map_err(|_| EafError::Format("Invalid chunk uncompressed size bytes".into()))?,
-        );
+        let offset = read_u64_le(&bytes[32..40])?;
+        let compressed_size = read_u64_le(&bytes[40..48])?;
+        let uncompressed_size = read_u64_le(&bytes[48..56])?;
         let algorithm = bytes[56];
         Ok(Self {
             hash,
@@ -230,11 +401,12 @@ impl ChunkIndexEntry {
             .offset
             .checked_add(self.compressed_size)
             .ok_or_else(|| EafError::Format("Chunk bounds overflow".into()))?;
-        if self.algorithm > 1
+        if self.algorithm > ALGO_RAW
             || self.compressed_size == 0
             || self.uncompressed_size == 0
             || self.compressed_size > MAX_COMPRESSED_CHUNK_SIZE
             || self.uncompressed_size > MAX_CHUNK_SIZE
+            || (self.algorithm == ALGO_RAW && self.compressed_size != self.uncompressed_size)
             || self.offset < HEADER_SIZE
             || end > items_offset
         {
@@ -299,7 +471,7 @@ impl ArchiveFooter {
         }
         let version = read_u32_le(&buf[8..12])?;
         let flags = read_u32_le(&buf[12..16])?;
-        if version != FORMAT_VERSION || flags != 0 {
+        if version != FORMAT_VERSION || (flags & !FLAG_ITEMS_COMPRESSED) != 0 {
             return Err(EafError::Format(
                 "Unsupported metadata version or flags".into(),
             ));
@@ -365,10 +537,14 @@ impl ArchiveFooter {
             chunks_digest,
         })
     }
+
+    pub fn items_compressed(&self) -> bool {
+        (self.flags & FLAG_ITEMS_COMPRESSED) != 0
+    }
 }
 
 /// Seekable reader handle for an archive's validated header and footer.
-/// Allows streaming items and O(log N) on-disk binary search over chunks without loading
+/// Allows streaming items and O(log N) / O(1) on-disk chunk index lookups without loading
 /// the entire metadata object into memory.
 #[derive(Debug, Clone)]
 pub struct ArchiveIndex {
@@ -404,65 +580,107 @@ impl ArchiveIndex {
         Ok(Self { footer, limits })
     }
 
-    /// Streams each length-prefixed item record from disk while verifying the BLAKE3
-    /// digest of the items section and enforcing per-record and cumulative limits.
-    pub fn stream_items<R: Read + Seek, F>(&self, reader: &mut R, mut on_item: F) -> EafResult<()>
+    /// Reads the `idx`-th 64-byte record from the chunk index section in O(1) seek time.
+    pub fn read_chunk_entry_at<R: Read + Seek>(
+        &self,
+        reader: &mut R,
+        idx: u64,
+    ) -> EafResult<ChunkIndexEntry> {
+        if idx >= self.footer.chunks_count {
+            return Err(EafError::Format("Chunk index out of bounds".into()));
+        }
+        let pos = self.footer.chunks_offset + idx * CHUNK_INDEX_ENTRY_SIZE;
+        reader.seek(SeekFrom::Start(pos))?;
+        let mut rec = [0u8; 64];
+        reader.read_exact(&mut rec)?;
+        let entry = ChunkIndexEntry::from_bytes(&rec)?;
+        entry.validate(self.footer.items_offset)?;
+        Ok(entry)
+    }
+
+    /// Performs an O(log N) binary search directly on disk in the sorted 64-byte chunk index.
+    pub fn lookup_chunk<R: Read + Seek>(
+        &self,
+        reader: &mut R,
+        hash: &[u8; 32],
+    ) -> EafResult<Option<EafChunk>> {
+        let mut lo = 0u64;
+        let mut hi = self.footer.chunks_count;
+        let mut rec = [0u8; 64];
+
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let pos = self.footer.chunks_offset + mid * CHUNK_INDEX_ENTRY_SIZE;
+            reader.seek(SeekFrom::Start(pos))?;
+            reader.read_exact(&mut rec)?;
+            let entry = ChunkIndexEntry::from_bytes(&rec)?;
+            match entry.hash.cmp(hash) {
+                std::cmp::Ordering::Equal => {
+                    entry.validate(self.footer.items_offset)?;
+                    return Ok(Some(entry.to_eaf_chunk()));
+                }
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+            }
+        }
+        Ok(None)
+    }
+
+    /// Streams each length-prefixed item wire record while verifying `items_digest` on the
+    /// on-disk bytes and bounding decompressed output to `limits.max_items_section_bytes`.
+    fn stream_items_wire<R: Read + Seek, F>(&self, reader: &mut R, mut on_wire: F) -> EafResult<()>
     where
-        F: FnMut(ArchiveItem) -> EafResult<()>,
+        F: FnMut(ArchiveItemWireOwned) -> EafResult<()>,
     {
         reader.seek(SeekFrom::Start(self.footer.items_offset))?;
-        let mut hasher = blake3::Hasher::new();
-        let mut consumed = 0u64;
-        let mut total_chunk_refs = 0usize;
-        let mut record_buf = Vec::new();
+        let mut raw_stream = HashLimitedReader {
+            inner: reader,
+            remaining: self.footer.items_len,
+            hasher: blake3::Hasher::new(),
+        };
 
-        for _ in 0..self.footer.items_count {
-            if self.footer.items_len - consumed < 4 {
-                return Err(EafError::Format("Truncated item length prefix".into()));
-            }
-            let mut len_bytes = [0u8; 4];
-            reader.read_exact(&mut len_bytes)?;
-            hasher.update(&len_bytes);
-            consumed += 4;
-
-            let record_len = u32::from_le_bytes(len_bytes) as usize;
-            if record_len == 0 {
-                return Err(EafError::Format("Empty item record".into()));
-            }
-            if record_len > self.limits.max_item_record_bytes {
-                return Err(EafError::LimitExceeded(format!(
-                    "Item record length {} exceeds limit {}",
-                    record_len, self.limits.max_item_record_bytes
-                )));
-            }
-            if (record_len as u64) > self.footer.items_len - consumed {
+        if self.footer.items_compressed() {
+            let mut decoder = zstd::stream::read::Decoder::new(&mut raw_stream)
+                .map_err(|e| EafError::Compression(e.to_string()))?;
+            read_wire_records_from_stream(
+                &mut decoder,
+                self.footer.items_count,
+                self.footer.chunks_count,
+                &self.limits,
+                &mut on_wire,
+            )?;
+            // Ensure no trailing uncompressed bytes exist inside the Zstd stream.
+            let mut extra = [0u8; 1];
+            if decoder
+                .read(&mut extra)
+                .map_err(|e| EafError::Compression(e.to_string()))?
+                != 0
+            {
                 return Err(EafError::Format(
-                    "Item record extends past items section".into(),
+                    "Trailing uncompressed bytes in items section".into(),
                 ));
             }
-
-            record_buf.resize(record_len, 0);
-            reader.read_exact(&mut record_buf)?;
-            hasher.update(&record_buf);
-            consumed += record_len as u64;
-
-            let item = decode_item_record(&record_buf, &self.limits)?;
-            total_chunk_refs = total_chunk_refs
-                .checked_add(item.chunks.len())
-                .ok_or_else(|| EafError::LimitExceeded("Total chunk ref count overflow".into()))?;
-            if total_chunk_refs > self.limits.max_total_chunk_refs {
-                return Err(EafError::LimitExceeded(format!(
-                    "Total chunk refs {} exceeds limit {}",
-                    total_chunk_refs, self.limits.max_total_chunk_refs
-                )));
+            drop(decoder);
+            // Ensure no trailing compressed bytes exist past the Zstd frame.
+            if raw_stream.remaining != 0 {
+                return Err(EafError::Format(
+                    "Trailing compressed bytes in items section".into(),
+                ));
             }
-            on_item(item)?;
+        } else {
+            read_wire_records_from_stream(
+                &mut raw_stream,
+                self.footer.items_count,
+                self.footer.chunks_count,
+                &self.limits,
+                &mut on_wire,
+            )?;
+            if raw_stream.remaining != 0 {
+                return Err(EafError::Format("Trailing bytes in items section".into()));
+            }
         }
 
-        if consumed != self.footer.items_len {
-            return Err(EafError::Format("Trailing bytes in items section".into()));
-        }
-        if hasher.finalize().as_bytes() != &self.footer.items_digest {
+        if raw_stream.hasher.finalize().as_bytes() != &self.footer.items_digest {
             return Err(EafError::Integrity(
                 "Items section checksum mismatch".into(),
             ));
@@ -470,8 +688,30 @@ impl ArchiveIndex {
         Ok(())
     }
 
-    /// Streams and verifies the chunk index section digest, strict sort order, and bounds
-    /// without buffering the entire chunk map in memory.
+    /// Streams each item from disk, resolving chunk hashes without loading the full chunk map.
+    pub fn stream_items<R: Read + Seek, F>(&self, reader: &mut R, mut on_item: F) -> EafResult<()>
+    where
+        F: FnMut(ArchiveItem) -> EafResult<()>,
+    {
+        // Read just the 32-byte hashes from the chunk index if chunks exist (32 B/chunk).
+        let chunk_hashes = if self.footer.chunks_count > 0 {
+            self.read_chunk_hashes_verified(reader)?
+        } else {
+            Vec::new()
+        };
+
+        self.stream_items_wire(reader, |wire| {
+            let item = materialize_item(wire, |idx| {
+                chunk_hashes
+                    .get(idx as usize)
+                    .copied()
+                    .ok_or_else(|| EafError::Format("Chunk index out of bounds".into()))
+            })?;
+            on_item(item)
+        })
+    }
+
+    /// Streams and verifies the chunk index section digest, strict sort order, and bounds.
     pub fn verify_chunk_index_stream<R: Read + Seek>(&self, reader: &mut R) -> EafResult<()> {
         reader.seek(SeekFrom::Start(self.footer.chunks_offset))?;
         let mut hasher = blake3::Hasher::new();
@@ -507,36 +747,42 @@ impl ArchiveIndex {
         Ok(())
     }
 
-    /// Performs an O(log N) binary search directly on disk in the sorted 64-byte chunk index.
-    pub fn lookup_chunk<R: Read + Seek>(
+    fn read_chunk_hashes_verified<R: Read + Seek>(
         &self,
         reader: &mut R,
-        hash: &[u8; 32],
-    ) -> EafResult<Option<EafChunk>> {
-        let mut lo = 0u64;
-        let mut hi = self.footer.chunks_count;
+    ) -> EafResult<Vec<[u8; 32]>> {
+        reader.seek(SeekFrom::Start(self.footer.chunks_offset))?;
+        let mut hasher = blake3::Hasher::new();
+        let mut prev_hash: Option<[u8; 32]> = None;
+        let mut hashes = Vec::with_capacity(self.footer.chunks_count.min(4096) as usize);
         let mut rec = [0u8; 64];
 
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            let pos = self.footer.chunks_offset + mid * CHUNK_INDEX_ENTRY_SIZE;
-            reader.seek(SeekFrom::Start(pos))?;
+        for _ in 0..self.footer.chunks_count {
             reader.read_exact(&mut rec)?;
+            hasher.update(&rec);
             let entry = ChunkIndexEntry::from_bytes(&rec)?;
-            match entry.hash.cmp(hash) {
-                std::cmp::Ordering::Equal => {
-                    entry.validate(self.footer.items_offset)?;
-                    return Ok(Some(entry.to_eaf_chunk()));
-                }
-                std::cmp::Ordering::Less => lo = mid + 1,
-                std::cmp::Ordering::Greater => hi = mid,
+            if let Some(prev) = prev_hash
+                && entry.hash <= prev
+            {
+                return Err(EafError::Format(
+                    "Chunk index is not strictly sorted by hash".into(),
+                ));
             }
+            prev_hash = Some(entry.hash);
+            entry.validate(self.footer.items_offset)?;
+            hashes.push(entry.hash);
         }
-        Ok(None)
+
+        if hasher.finalize().as_bytes() != &self.footer.chunks_digest {
+            return Err(EafError::Integrity(
+                "Chunk index section checksum mismatch".into(),
+            ));
+        }
+        Ok(hashes)
     }
 
-    /// Finds a single item by ID by streaming the items section (verifying section digests)
-    /// without loading the chunk map into memory.
+    /// Finds a single item by ID by streaming the items section (verifying both section digests)
+    /// and resolving only that item's chunk references via O(1) index lookups.
     pub fn find_item_by_id<R: Read + Seek>(
         &self,
         reader: &mut R,
@@ -545,34 +791,34 @@ impl ArchiveIndex {
         if target_id <= 0 {
             return Ok(None);
         }
-        let mut found = None;
-        self.stream_items(reader, |item| {
-            if item.id == Some(target_id) {
-                if found.is_some() {
+        let mut found_wire = None;
+        self.stream_items_wire(reader, |wire| {
+            if wire.id == Some(target_id) {
+                if found_wire.is_some() {
                     return Err(EafError::Format("Duplicate item ID".into()));
                 }
-                found = Some(item);
+                found_wire = Some(wire);
             }
             Ok(())
         })?;
         self.verify_chunk_index_stream(reader)?;
-        if let Some(ref item) = found {
-            validate_single_item_basics(item, &self.limits)?;
-        }
-        Ok(found)
+        let Some(wire) = found_wire else {
+            return Ok(None);
+        };
+        let item = materialize_item(wire, |idx| {
+            let entry = self.read_chunk_entry_at(reader, idx as u64)?;
+            Ok(entry.hash)
+        })?;
+        validate_single_item_basics(&item, &self.limits)?;
+        Ok(Some(item))
     }
 
     /// Reads and validates the full `EafMetadata` into memory using the configured limits.
     pub fn read_all_metadata<R: Read + Seek>(&self, reader: &mut R) -> EafResult<EafMetadata> {
-        let mut items = Vec::with_capacity(self.footer.items_count.min(4096) as usize);
-        self.stream_items(reader, |item| {
-            items.push(item);
-            Ok(())
-        })?;
-
         reader.seek(SeekFrom::Start(self.footer.chunks_offset))?;
         let mut hasher = blake3::Hasher::new();
         let mut chunks = HashMap::with_capacity(self.footer.chunks_count.min(4096) as usize);
+        let mut chunk_hashes = Vec::with_capacity(self.footer.chunks_count.min(4096) as usize);
         let mut prev_hash: Option<[u8; 32]> = None;
         let mut rec = [0u8; 64];
 
@@ -589,6 +835,7 @@ impl ArchiveIndex {
             }
             prev_hash = Some(entry.hash);
             entry.validate(self.footer.items_offset)?;
+            chunk_hashes.push(entry.hash);
             chunks.insert(format_hex_hash(&entry.hash), entry.to_eaf_chunk());
         }
 
@@ -598,9 +845,183 @@ impl ArchiveIndex {
             ));
         }
 
+        let mut items = Vec::with_capacity(self.footer.items_count.min(4096) as usize);
+        self.stream_items_wire(reader, |wire| {
+            let item = materialize_item(wire, |idx| {
+                chunk_hashes
+                    .get(idx as usize)
+                    .copied()
+                    .ok_or_else(|| EafError::Format("Chunk index out of bounds".into()))
+            })?;
+            items.push(item);
+            Ok(())
+        })?;
+
         let metadata = EafMetadata { items, chunks };
         validate_metadata_with_limits(&metadata, self.footer.items_offset, &self.limits)?;
         Ok(metadata)
+    }
+}
+
+fn materialize_item<F>(wire: ArchiveItemWireOwned, mut resolve_hash: F) -> EafResult<ArchiveItem>
+where
+    F: FnMut(u32) -> EafResult<[u8; 32]>,
+{
+    let mut chunks = Vec::with_capacity(wire.chunks.len());
+    let mut file_pos = 0u64;
+    for r in wire.chunks {
+        let hash_bytes = resolve_hash(r.chunk_idx)?;
+        chunks.push(ItemChunkRef {
+            hash: format_hex_hash(&hash_bytes),
+            file_pos,
+            block_offset: r.block_offset,
+            uncompressed_size: r.uncompressed_size,
+        });
+        file_pos = file_pos
+            .checked_add(r.uncompressed_size)
+            .ok_or_else(|| EafError::Format("File size overflow".into()))?;
+    }
+    Ok(ArchiveItem {
+        id: wire.id,
+        parent_id: wire.parent_id,
+        kind: wire.kind,
+        name: wire.name,
+        symlink_target: wire.symlink_target,
+        created_at: wire.created_at,
+        modified_at: wire.modified_at,
+        accessed_at: wire.accessed_at,
+        size: wire.size,
+        compressed_size: wire.compressed_size,
+        content_hash: wire.content_hash,
+        payload: wire.payload,
+        payload_algorithm: wire.payload_algorithm,
+        chunks,
+    })
+}
+
+fn read_wire_records_from_stream<R: Read, F>(
+    stream: &mut R,
+    items_count: u64,
+    chunks_count: u64,
+    limits: &MetadataLimits,
+    on_wire: &mut F,
+) -> EafResult<()>
+where
+    F: FnMut(ArchiveItemWireOwned) -> EafResult<()>,
+{
+    let mut uncompressed_consumed = 0u64;
+    let mut total_chunk_refs = 0usize;
+    let mut record_buf = Vec::new();
+
+    for _ in 0..items_count {
+        let mut len_bytes = [0u8; 4];
+        stream.read_exact(&mut len_bytes).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                EafError::Format("Truncated item length prefix".into())
+            } else {
+                EafError::Io(e)
+            }
+        })?;
+        uncompressed_consumed = uncompressed_consumed
+            .checked_add(4)
+            .ok_or_else(|| EafError::LimitExceeded("Items section size overflow".into()))?;
+        if uncompressed_consumed > limits.max_items_section_bytes {
+            return Err(EafError::LimitExceeded(
+                "Decompressed items section exceeds limit".into(),
+            ));
+        }
+
+        let record_len = u32::from_le_bytes(len_bytes) as usize;
+        if record_len == 0 {
+            return Err(EafError::Format("Empty item record".into()));
+        }
+        if record_len > limits.max_item_record_bytes {
+            return Err(EafError::LimitExceeded(format!(
+                "Item record length {} exceeds limit {}",
+                record_len, limits.max_item_record_bytes
+            )));
+        }
+        uncompressed_consumed = uncompressed_consumed
+            .checked_add(record_len as u64)
+            .ok_or_else(|| EafError::LimitExceeded("Items section size overflow".into()))?;
+        if uncompressed_consumed > limits.max_items_section_bytes {
+            return Err(EafError::LimitExceeded(
+                "Decompressed items section exceeds limit".into(),
+            ));
+        }
+
+        record_buf.resize(record_len, 0);
+        stream.read_exact(&mut record_buf).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                EafError::Format("Truncated item record".into())
+            } else {
+                EafError::Io(e)
+            }
+        })?;
+
+        let wire = decode_item_wire_record(&record_buf, limits, chunks_count)?;
+        total_chunk_refs = total_chunk_refs
+            .checked_add(wire.chunks.len())
+            .ok_or_else(|| EafError::LimitExceeded("Total chunk ref count overflow".into()))?;
+        if total_chunk_refs > limits.max_total_chunk_refs {
+            return Err(EafError::LimitExceeded(format!(
+                "Total chunk refs {} exceeds limit {}",
+                total_chunk_refs, limits.max_total_chunk_refs
+            )));
+        }
+        on_wire(wire)?;
+    }
+
+    Ok(())
+}
+
+struct HashLimitedReader<'a, R: Read> {
+    inner: &'a mut R,
+    remaining: u64,
+    hasher: blake3::Hasher,
+}
+
+impl<R: Read> Read for HashLimitedReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.remaining == 0 {
+            return Ok(0);
+        }
+        let max_read = (buf.len() as u64).min(self.remaining) as usize;
+        let n = self.inner.read(&mut buf[..max_read])?;
+        if n > 0 {
+            self.hasher.update(&buf[..n]);
+            self.remaining -= n as u64;
+        }
+        Ok(n)
+    }
+}
+
+struct HashCountingWriter<'a, W: Write> {
+    inner: &'a mut W,
+    bytes_written: u64,
+    limit: u64,
+    hasher: blake3::Hasher,
+}
+
+impl<W: Write> Write for HashCountingWriter<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let next = self
+            .bytes_written
+            .checked_add(buf.len() as u64)
+            .ok_or_else(|| std::io::Error::other("Items section byte count overflow"))?;
+        if next > self.limit {
+            return Err(std::io::Error::other(
+                "Compressed items section exceeds metadata limit",
+            ));
+        }
+        self.inner.write_all(buf)?;
+        self.hasher.update(buf);
+        self.bytes_written = next;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
     }
 }
 
@@ -786,69 +1207,80 @@ impl<'de> DeserializeSeed<'de> for BoundedOptionBytesSeed {
     }
 }
 
-struct BoundedItemChunkRefSeed;
+struct BoundedChunkRefWireSeed {
+    chunks_count: u64,
+}
 
-impl<'de> DeserializeSeed<'de> for BoundedItemChunkRefSeed {
-    type Value = ItemChunkRef;
+impl<'de> DeserializeSeed<'de> for BoundedChunkRefWireSeed {
+    type Value = ItemChunkRefWire;
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
-        struct RefVisitor;
+        struct RefVisitor(u64);
         impl<'de> Visitor<'de> for RefVisitor {
-            type Value = ItemChunkRef;
+            type Value = ItemChunkRefWire;
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                write!(f, "ItemChunkRef tuple")
+                write!(f, "ItemChunkRefWire tuple")
             }
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                let hash = seq
-                    .next_element_seed(BoundedStringSeed { max_len: 64 })?
+                let chunk_idx = seq
+                    .next_element::<u32>()?
                     .ok_or_else(|| de::Error::invalid_length(0, &self))?;
-                let file_pos = seq
+                if (chunk_idx as u64) >= self.0 {
+                    return Err(de::Error::custom("chunk index out of bounds"));
+                }
+                let block_offset = seq
                     .next_element::<u64>()?
                     .ok_or_else(|| de::Error::invalid_length(1, &self))?;
                 let uncompressed_size = seq
                     .next_element::<u64>()?
                     .ok_or_else(|| de::Error::invalid_length(2, &self))?;
-                Ok(ItemChunkRef {
-                    hash,
-                    file_pos,
+                Ok(ItemChunkRefWire {
+                    chunk_idx,
+                    block_offset,
                     uncompressed_size,
                 })
             }
         }
         deserializer.deserialize_struct(
-            "ItemChunkRef",
-            &["hash", "file_pos", "uncompressed_size"],
-            RefVisitor,
+            "ItemChunkRefWire",
+            &["chunk_idx", "block_offset", "uncompressed_size"],
+            RefVisitor(self.chunks_count),
         )
     }
 }
 
-struct BoundedChunkRefsSeed {
+struct BoundedChunkRefsWireSeed {
     max_len: usize,
+    chunks_count: u64,
 }
 
-impl<'de> DeserializeSeed<'de> for BoundedChunkRefsSeed {
-    type Value = Vec<ItemChunkRef>;
+impl<'de> DeserializeSeed<'de> for BoundedChunkRefsWireSeed {
+    type Value = Vec<ItemChunkRefWire>;
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
-        struct VecVisitor(usize);
+        struct VecVisitor {
+            max_len: usize,
+            chunks_count: u64,
+        }
         impl<'de> Visitor<'de> for VecVisitor {
-            type Value = Vec<ItemChunkRef>;
+            type Value = Vec<ItemChunkRefWire>;
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                write!(f, "a sequence of at most {} chunk references", self.0)
+                write!(f, "a sequence of at most {} chunk references", self.max_len)
             }
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
                 if let Some(hint) = seq.size_hint()
-                    && hint > self.0
+                    && hint > self.max_len
                 {
                     return Err(de::Error::custom(
                         "chunk ref count exceeds bounded allocation limit",
                     ));
                 }
-                let cap = seq.size_hint().unwrap_or(0).min(self.0).min(256);
+                let cap = seq.size_hint().unwrap_or(0).min(self.max_len).min(256);
                 let mut out = Vec::with_capacity(cap);
-                while let Some(elem) = seq.next_element_seed(BoundedItemChunkRefSeed)? {
-                    if out.len() >= self.0 {
+                while let Some(elem) = seq.next_element_seed(BoundedChunkRefWireSeed {
+                    chunks_count: self.chunks_count,
+                })? {
+                    if out.len() >= self.max_len {
                         return Err(de::Error::custom(
                             "chunk ref count exceeds bounded allocation limit",
                         ));
@@ -858,23 +1290,30 @@ impl<'de> DeserializeSeed<'de> for BoundedChunkRefsSeed {
                 Ok(out)
             }
         }
-        deserializer.deserialize_seq(VecVisitor(self.max_len))
+        deserializer.deserialize_seq(VecVisitor {
+            max_len: self.max_len,
+            chunks_count: self.chunks_count,
+        })
     }
 }
 
-struct BoundedArchiveItemSeed<'a> {
+struct BoundedArchiveItemWireSeed<'a> {
     limits: &'a MetadataLimits,
+    chunks_count: u64,
 }
 
-impl<'de> DeserializeSeed<'de> for BoundedArchiveItemSeed<'_> {
-    type Value = ArchiveItem;
+impl<'de> DeserializeSeed<'de> for BoundedArchiveItemWireSeed<'_> {
+    type Value = ArchiveItemWireOwned;
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
-        struct ItemVisitor<'a>(&'a MetadataLimits);
+        struct ItemVisitor<'a> {
+            limits: &'a MetadataLimits,
+            chunks_count: u64,
+        }
         impl<'de> Visitor<'de> for ItemVisitor<'_> {
-            type Value = ArchiveItem;
+            type Value = ArchiveItemWireOwned;
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                write!(f, "ArchiveItem record")
+                write!(f, "ArchiveItemWire record")
             }
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
                 let id = seq
@@ -888,12 +1327,12 @@ impl<'de> DeserializeSeed<'de> for BoundedArchiveItemSeed<'_> {
                     .ok_or_else(|| de::Error::invalid_length(2, &self))?;
                 let name = seq
                     .next_element_seed(BoundedStringSeed {
-                        max_len: self.0.max_name_bytes,
+                        max_len: self.limits.max_name_bytes,
                     })?
                     .ok_or_else(|| de::Error::invalid_length(3, &self))?;
                 let symlink_target = seq
                     .next_element_seed(BoundedOptionStringSeed {
-                        max_len: self.0.max_symlink_target_bytes,
+                        max_len: self.limits.max_symlink_target_bytes,
                     })?
                     .ok_or_else(|| de::Error::invalid_length(4, &self))?;
                 let created_at = seq
@@ -923,12 +1362,13 @@ impl<'de> DeserializeSeed<'de> for BoundedArchiveItemSeed<'_> {
                     .next_element::<u8>()?
                     .ok_or_else(|| de::Error::invalid_length(12, &self))?;
                 let chunks = seq
-                    .next_element_seed(BoundedChunkRefsSeed {
-                        max_len: self.0.max_chunks_per_item,
+                    .next_element_seed(BoundedChunkRefsWireSeed {
+                        max_len: self.limits.max_chunks_per_item,
+                        chunks_count: self.chunks_count,
                     })?
                     .ok_or_else(|| de::Error::invalid_length(13, &self))?;
 
-                Ok(ArchiveItem {
+                Ok(ArchiveItemWireOwned {
                     id,
                     parent_id,
                     kind,
@@ -947,7 +1387,7 @@ impl<'de> DeserializeSeed<'de> for BoundedArchiveItemSeed<'_> {
             }
         }
         deserializer.deserialize_struct(
-            "ArchiveItem",
+            "ArchiveItemWire",
             &[
                 "id",
                 "parent_id",
@@ -964,14 +1404,19 @@ impl<'de> DeserializeSeed<'de> for BoundedArchiveItemSeed<'_> {
                 "payload_algorithm",
                 "chunks",
             ],
-            ItemVisitor(self.limits),
+            ItemVisitor {
+                limits: self.limits,
+                chunks_count: self.chunks_count,
+            },
         )
     }
 }
 
-/// Decodes a single postcard-encoded `ArchiveItem` record using bounded allocation visitors
-/// and rejects any trailing bytes.
-pub fn decode_item_record(bytes: &[u8], limits: &MetadataLimits) -> EafResult<ArchiveItem> {
+fn decode_item_wire_record(
+    bytes: &[u8],
+    limits: &MetadataLimits,
+    chunks_count: u64,
+) -> EafResult<ArchiveItemWireOwned> {
     if bytes.len() > limits.max_item_record_bytes {
         return Err(EafError::LimitExceeded(format!(
             "Item record length {} exceeds limit {}",
@@ -980,21 +1425,35 @@ pub fn decode_item_record(bytes: &[u8], limits: &MetadataLimits) -> EafResult<Ar
         )));
     }
     let mut deserializer = postcard::Deserializer::from_bytes(bytes);
-    let item = BoundedArchiveItemSeed { limits }
-        .deserialize(&mut deserializer)
-        .map_err(|e| {
-            let msg = e.to_string();
-            if msg.contains("bounded allocation limit") {
-                EafError::LimitExceeded(msg)
-            } else {
-                EafError::Serialization(e)
-            }
-        })?;
+    let item = BoundedArchiveItemWireSeed {
+        limits,
+        chunks_count,
+    }
+    .deserialize(&mut deserializer)
+    .map_err(|e| {
+        let msg = e.to_string();
+        if msg.contains("bounded allocation limit") {
+            EafError::LimitExceeded(msg)
+        } else {
+            EafError::Serialization(e)
+        }
+    })?;
     let remainder = deserializer.finalize()?;
     if !remainder.is_empty() {
         return Err(EafError::Format("Trailing bytes in item record".into()));
     }
     Ok(item)
+}
+
+/// Decodes a single postcard-encoded item wire record using bounded allocation visitors and
+/// rejects trailing bytes. Intended for fuzzing and standalone record validation.
+pub fn decode_item_record(bytes: &[u8], limits: &MetadataLimits) -> EafResult<ArchiveItem> {
+    let wire = decode_item_wire_record(bytes, limits, limits.max_chunks as u64)?;
+    materialize_item(wire, |idx| {
+        let mut h = [0u8; 32];
+        h[0..4].copy_from_slice(&idx.to_le_bytes());
+        Ok(h)
+    })
 }
 
 fn validate_single_item_basics(item: &ArchiveItem, limits: &MetadataLimits) -> EafResult<()> {
@@ -1009,7 +1468,7 @@ fn validate_single_item_basics(item: &ArchiveItem, limits: &MetadataLimits) -> E
         return Err(EafError::LimitExceeded("Item name length exceeded".into()));
     }
     validate_entry_name(&item.name)?;
-    if item.payload_algorithm > 1 {
+    if item.payload_algorithm > ALGO_RAW {
         return Err(invalid("Invalid payload algorithm"));
     }
     if item.kind != ItemKind::File {
@@ -1046,14 +1505,15 @@ fn validate_single_item_basics(item: &ArchiveItem, limits: &MetadataLimits) -> E
         && (!item.chunks.is_empty()
             || item.size as u64 > MAX_INLINE_SIZE
             || payload.len() as u64 > MAX_COMPRESSED_CHUNK_SIZE
-            || payload.len() as u64 != item.compressed_size as u64)
+            || payload.len() as u64 != item.compressed_size as u64
+            || (item.payload_algorithm == ALGO_RAW && payload.len() as u64 != item.size as u64))
     {
         return Err(invalid("Invalid inline payload metadata"));
     }
     Ok(())
 }
 
-/// Validates all structural, bounds, graph, chunk, and path invariants of an `EafMetadata` instance.
+/// Validates all structural, bounds, graph, chunk, slice, and path invariants of an `EafMetadata`.
 pub fn validate_metadata_with_limits(
     metadata: &EafMetadata,
     items_offset: u64,
@@ -1122,7 +1582,6 @@ pub fn validate_metadata_with_limits(
             chain.push(current);
             current = item.parent_id;
         }
-        // Also compute total depth for items whose parent was already in `complete`
         let mut total_depth = 0usize;
         let mut walk = id;
         while walk != 0 {
@@ -1156,7 +1615,7 @@ pub fn validate_metadata_with_limits(
         return Err(invalid("Overlapping chunk ranges"));
     }
 
-    // Validate chunk references and symlink targets
+    // Validate chunk references, solid-block slice bounds, and symlink targets
     for item in &metadata.items {
         if item.kind == ItemKind::Symlink {
             let mut parent_components = Vec::new();
@@ -1182,16 +1641,21 @@ pub fn validate_metadata_with_limits(
                     .chunks
                     .get(&reference.hash)
                     .ok_or_else(|| invalid("Missing referenced chunk"))?;
+                let slice_end = reference
+                    .block_offset
+                    .checked_add(reference.uncompressed_size)
+                    .ok_or_else(|| invalid("Chunk slice offset overflow"))?;
                 if reference.file_pos != position
-                    || reference.uncompressed_size != chunk.uncompressed_size
+                    || reference.uncompressed_size == 0
+                    || slice_end > chunk.uncompressed_size
                 {
-                    return Err(invalid("Invalid chunk sequence"));
+                    return Err(invalid("Invalid chunk sequence or solid slice bounds"));
                 }
                 position = position
                     .checked_add(reference.uncompressed_size)
                     .ok_or_else(|| invalid("File size overflow"))?;
                 compressed = compressed
-                    .checked_add(chunk.compressed_size)
+                    .checked_add(slice_compressed_size(chunk, reference.uncompressed_size))
                     .ok_or_else(|| invalid("Compressed size overflow"))?;
             }
             if position != item.size as u64 || compressed != item.compressed_size as u64 {
@@ -1217,8 +1681,8 @@ pub fn read_metadata_with_limits<R: Read + Seek>(
     index.read_all_metadata(reader)
 }
 
-/// Writes length-prefixed items, the sorted fixed-record chunk index, the 160-byte checksummed
-/// footer, and the 20-byte archive header.
+/// Writes Zstd-compressed length-prefixed items (with `u32` chunk indices), the sorted
+/// fixed-record 64-byte chunk index, the 160-byte checksummed footer, and the 20-byte header.
 pub fn write_metadata_to_file<W: Write + Seek>(
     writer: &mut W,
     metadata: &EafMetadata,
@@ -1246,37 +1710,7 @@ pub fn write_metadata_with_limits<W: Write + Seek>(
         return Err(EafError::LimitExceeded("Chunk count limit exceeded".into()));
     }
 
-    // 1. Write length-prefixed items section
-    let mut items_hasher = blake3::Hasher::new();
-    let mut items_len = 0u64;
-    for item in &metadata.items {
-        let encoded = postcard::to_allocvec(item)?;
-        if encoded.len() > limits.max_item_record_bytes {
-            return Err(EafError::LimitExceeded(
-                "Encoded item record exceeds limit".into(),
-            ));
-        }
-        let rec_len = u32::try_from(encoded.len())
-            .map_err(|_| EafError::LimitExceeded("Item record length overflow".into()))?;
-        let len_bytes = rec_len.to_le_bytes();
-        items_len = items_len
-            .checked_add(4 + encoded.len() as u64)
-            .ok_or_else(|| EafError::LimitExceeded("Items section size overflow".into()))?;
-        if items_len > limits.max_items_section_bytes {
-            return Err(EafError::LimitExceeded(
-                "Items section size limit exceeded".into(),
-            ));
-        }
-        writer.write_all(&len_bytes)?;
-        writer.write_all(&encoded)?;
-        items_hasher.update(&len_bytes);
-        items_hasher.update(&encoded);
-    }
-
-    // 2. Write sorted fixed-size 64-byte chunk index section
-    let chunks_offset = items_offset
-        .checked_add(items_len)
-        .ok_or_else(|| EafError::Format("Chunk index offset overflow".into()))?;
+    // 1. Sort all chunks first so every chunk hash has a deterministic `u32` index.
     let mut sorted_chunks: BTreeMap<[u8; 32], ChunkIndexEntry> = BTreeMap::new();
     for (hex, chunk) in &metadata.chunks {
         let raw_hash = parse_hex_hash(hex)?;
@@ -1302,6 +1736,89 @@ pub fn write_metadata_with_limits<W: Write + Seek>(
         ));
     }
 
+    let mut hash_to_idx: HashMap<&str, u32> = HashMap::with_capacity(sorted_chunks.len());
+    let mut raw_to_idx: HashMap<[u8; 32], u32> = HashMap::with_capacity(sorted_chunks.len());
+    for (idx, &raw_hash) in sorted_chunks.keys().enumerate() {
+        let idx_u32 = u32::try_from(idx)
+            .map_err(|_| EafError::LimitExceeded("Chunk index exceeds u32::MAX".into()))?;
+        raw_to_idx.insert(raw_hash, idx_u32);
+    }
+    for hex in metadata.chunks.keys() {
+        let raw = parse_hex_hash(hex)?;
+        hash_to_idx.insert(hex.as_str(), raw_to_idx[&raw]);
+    }
+
+    // 2. Write Zstd-compressed length-prefixed items section (compact `u32` chunk indices).
+    let mut items_writer = HashCountingWriter {
+        inner: writer,
+        bytes_written: 0,
+        limit: limits.max_items_section_bytes,
+        hasher: blake3::Hasher::new(),
+    };
+    let mut zstd_enc = zstd::stream::write::Encoder::new(&mut items_writer, 3)
+        .map_err(|e| EafError::Compression(e.to_string()))?;
+
+    let mut uncompressed_items_len = 0u64;
+    for item in &metadata.items {
+        let mut wire_chunks = Vec::with_capacity(item.chunks.len());
+        for c in &item.chunks {
+            let chunk_idx = *hash_to_idx.get(c.hash.as_str()).ok_or_else(|| {
+                EafError::Format(format!("Missing chunk '{}' while writing metadata", c.hash))
+            })?;
+            wire_chunks.push(ItemChunkRefWire {
+                chunk_idx,
+                block_offset: c.block_offset,
+                uncompressed_size: c.uncompressed_size,
+            });
+        }
+        let wire = ArchiveItemWireRef {
+            id: item.id,
+            parent_id: item.parent_id,
+            kind: item.kind,
+            name: &item.name,
+            symlink_target: item.symlink_target.as_deref(),
+            created_at: item.created_at,
+            modified_at: item.modified_at,
+            accessed_at: item.accessed_at,
+            size: item.size,
+            compressed_size: item.compressed_size,
+            content_hash: item.content_hash,
+            payload: item.payload.as_deref(),
+            payload_algorithm: item.payload_algorithm,
+            chunks: wire_chunks,
+        };
+        let encoded = postcard::to_allocvec(&wire)?;
+        if encoded.len() > limits.max_item_record_bytes {
+            return Err(EafError::LimitExceeded(
+                "Encoded item record exceeds limit".into(),
+            ));
+        }
+        let rec_len = u32::try_from(encoded.len())
+            .map_err(|_| EafError::LimitExceeded("Item record length overflow".into()))?;
+        uncompressed_items_len = uncompressed_items_len
+            .checked_add(4 + encoded.len() as u64)
+            .ok_or_else(|| EafError::LimitExceeded("Items section size overflow".into()))?;
+        if uncompressed_items_len > limits.max_items_section_bytes {
+            return Err(EafError::LimitExceeded(
+                "Items section size limit exceeded".into(),
+            ));
+        }
+        zstd_enc.write_all(&rec_len.to_le_bytes())?;
+        zstd_enc.write_all(&encoded)?;
+    }
+
+    zstd_enc
+        .finish()
+        .map_err(|e| EafError::Compression(e.to_string()))?;
+    let items_len = items_writer.bytes_written;
+    let items_digest = *items_writer.hasher.finalize().as_bytes();
+    let writer = items_writer.inner;
+
+    // 3. Write sorted fixed-size 64-byte chunk index section (uncompressed for O(log N) seek).
+    let chunks_offset = items_offset
+        .checked_add(items_len)
+        .ok_or_else(|| EafError::Format("Chunk index offset overflow".into()))?;
+
     let mut chunks_hasher = blake3::Hasher::new();
     for entry in sorted_chunks.values() {
         let rec = entry.to_bytes();
@@ -1309,22 +1826,22 @@ pub fn write_metadata_with_limits<W: Write + Seek>(
         chunks_hasher.update(&rec);
     }
 
-    // 3. Write 160-byte checksummed footer
+    // 4. Write 160-byte checksummed footer
     let footer = ArchiveFooter {
         version: FORMAT_VERSION,
-        flags: 0,
+        flags: FLAG_ITEMS_COMPRESSED,
         items_offset,
         items_len,
         items_count: metadata.items.len() as u64,
         chunks_offset,
         chunks_len,
         chunks_count,
-        items_digest: *items_hasher.finalize().as_bytes(),
+        items_digest,
         chunks_digest: *chunks_hasher.finalize().as_bytes(),
     };
     writer.write_all(&footer.to_bytes())?;
 
-    // 4. Write 20-byte header at offset 0
+    // 5. Write 20-byte header at offset 0
     writer.seek(SeekFrom::Start(0))?;
     writer.write_all(HEADER_MAGIC)?;
     writer.write_all(&[0u8; 16])?;

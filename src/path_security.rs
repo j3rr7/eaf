@@ -349,11 +349,15 @@ impl AtomicFile {
         self.file.as_mut().expect("AtomicFile already committed")
     }
 
-    /// Flushes and syncs data to disk, verifies target safety, and atomically renames the
-    /// temporary file into `target_path`.
-    pub fn commit(mut self) -> EafResult<()> {
-        if let Some(file) = self.file.take() {
-            file.sync_all()?;
+    /// Flushes data to disk (optionally calling `sync_all` when `durable` is `true`),
+    /// verifies target safety, and atomically renames the temporary file into `target_path`.
+    pub fn commit(mut self, durable: bool) -> EafResult<()> {
+        if let Some(mut file) = self.file.take() {
+            use std::io::Write;
+            file.flush()?;
+            if durable {
+                file.sync_all()?;
+            }
             drop(file);
         }
         if let Ok(existing) = fs::symlink_metadata(&self.target_path)
@@ -365,7 +369,9 @@ impl AtomicFile {
             )));
         }
         fs::rename(&self.temp_path, &self.target_path)?;
-        sync_parent_dir(&self.target_path);
+        if durable {
+            sync_parent_dir(&self.target_path);
+        }
         self.committed = true;
         Ok(())
     }

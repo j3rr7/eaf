@@ -1,0 +1,13 @@
+[package]
+name = "eaf-cli"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "eaf"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+eaf-core = { path = "../.." }
+eaf-migrate = { path = "../eaf-migrate" }
