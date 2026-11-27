@@ -1,18 +1,75 @@
-import { Button, VerticalBox } from "std-widgets.slint";
+import { Button, LineEdit, VerticalBox, HorizontalBox } from "std-widgets.slint";
 
 export component AppWindow inherits Window {
-    in-out property <int> counter: 42;
-    callback request-increase-value();
+    title: "EAF";
+    width: 720px;
+    height: 480px;
+
+    in property <string> status: "Ready";
+    in property <string> source-path;
+    in property <string> archive-path;
+    callback create-archive(string, string);
+    callback verify-archive(string);
+    callback extract-archive(string, string);
+
+    background: #f7f7f5;
+
     VerticalBox {
+        padding: 32px;
+        spacing: 20px;
+
         Text {
-            text: "Counter: \{root.counter}";
+            text: "EAF archive manager";
+            font-size: 24px;
+            color: #202124;
         }
 
-        Button {
-            text: "Increase value";
-            clicked => {
-                root.request-increase-value();
+        Text {
+            text: "Create, verify, or extract an archive.";
+            color: #5f6368;
+        }
+
+        VerticalBox {
+            spacing: 8px;
+
+            Text { text: "Source folder"; color: #202124; }
+            LineEdit {
+                placeholder-text: "Path to a folder to archive";
+                text <=> root.source-path;
             }
+        }
+
+        VerticalBox {
+            spacing: 8px;
+
+            Text { text: "Archive file"; color: #202124; }
+            LineEdit {
+                placeholder-text: "Path to an .eaf file";
+                text <=> root.archive-path;
+            }
+        }
+
+        HorizontalBox {
+            spacing: 12px;
+            Button {
+                text: "Create archive";
+                clicked => { root.create-archive(root.source-path, root.archive-path); }
+            }
+            Button {
+                text: "Verify archive";
+                clicked => { root.verify-archive(root.archive-path); }
+            }
+            Button {
+                text: "Extract archive";
+                clicked => { root.extract-archive(root.archive-path, root.source-path); }
+            }
+        }
+
+        Rectangle { vertical-stretch: 1; }
+
+        Text {
+            text: "Status: \{root.status}";
+            color: #5f6368;
         }
     }
 }
